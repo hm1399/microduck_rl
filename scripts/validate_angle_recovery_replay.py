@@ -16,6 +16,17 @@ from validate_standup_replay import MICRODUCK_XML, StandupReplay
 BANDS = ((3.0, 5.0), (5.0, 15.0), (15.0, 30.0), (30.0, 60.0), (60.0, 90.0))
 
 
+def initial_height(tilt_deg: float, floor_height: float, upright_height: float = 0.115) -> float:
+    """Same interpolation as set_random_v6_standup_state(tilt_aware_z=True)."""
+    cosine = float(np.clip(math.cos(math.radians(tilt_deg)), 0.0, 1.0))
+    return floor_height + (upright_height - floor_height) * cosine
+
+
+def summarize_cases(cases: list[dict]) -> dict:
+    passed = sum(bool(case["pass"]) for case in cases)
+    return {"passed": passed, "total": len(cases), "pass_rate": passed / len(cases)}
+
+
 def quat_yaw_tilt(yaw: float, tilt_deg: float, family: str, sign: float = 1.0) -> tuple[float, float, float, float]:
     ct = math.cos(math.radians(tilt_deg) / 2.0)
     st = math.sin(math.radians(tilt_deg) / 2.0)
@@ -36,6 +47,10 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=66)
     parser.add_argument("--bands", default=None, help="comma-separated: 5-15,15-30,30-60,60-90")
     parser.add_argument("--json", type=Path, default=None)
+    parser.add_argument("--initialization", choices=("fixed-low", "tilt-aware"), default="fixed-low")
+    parser.add_argument("--protocol", choices=("legacy", "training"), default="legacy")
+    parser.add_argument("--families", nargs="+", choices=("face_down", "face_up", "side"),
+                        default=["face_down", "face_up", "side"])
     args = parser.parse_args()
     if args.cases_per_band <= 0:
         raise SystemExit("cases-per-band must be positive")
@@ -60,6 +75,8 @@ def main() -> int:
         push_speed=0.0,
     )
     rng = np.random.default_rng(args.seed)
+    # Independent stream preserves the historical yaw/angle cases exactly.
+    height_rng = np.random.default_rng(args.seed + 10000)
     payload_bands = {}
     for low, high in selected_bands:
         results = []
@@ -68,7 +85,12 @@ def main() -> int:
                 yaw = float(rng.uniform(-math.pi, math.pi))
                 tilt = float(rng.uniform(low, high))
                 sign = 1.0 if index % 2 == 0 else -1.0
-                result = run_case(replay, quat_yaw_tilt(yaw, tilt, family, sign))
+                floor_height = float(height_rng.uniform(0.06, 0.10))
+                if family not in args.families:
+                    continue
+                height = initial_height(tilt, floor_height) if args.initialization == "tilt-aware" else 0.08
+                result = run_case(replay, quat_yaw_tilt(yaw, tilt, family, sign),
+                                  initial_height=height, protocol=args.protocol)
                 results.append({"family": family, "tilt_deg": tilt, **result})
         band = f"{int(low)}-{int(high)}deg"
         passed = sum(bool(result["pass"]) for result in results)
@@ -77,6 +99,8 @@ def main() -> int:
             "total": len(results),
             "pass_rate": passed / len(results),
             "cases": results,
+            "families": {family: summarize_cases([r for r in results if r["family"] == family])
+                         for family in dict.fromkeys(args.families)},
         }
         print(f"{band:10} {passed}/{len(results)}")
     total = sum(band["total"] for band in payload_bands.values())
@@ -84,6 +108,11 @@ def main() -> int:
     payload = {
         "policy": str(args.policy),
         "seed": args.seed,
+        "initialization": args.initialization,
+        "protocol": args.protocol,
+        "initialization_parameters": {"prone_z_range": [0.06, 0.10], "upright_z": 0.115,
+                                      "joints": "HOME", "velocity": "zero"},
+        "scope": "CPU BAM nominal physics; reset height and success timing only, not training DR/noise",
         "bands": payload_bands,
         "passed": passed,
         "total": total,

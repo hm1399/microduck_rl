@@ -202,6 +202,10 @@ class StandupReplay:
 
         self.neck_pitch_qpos = self.policy.joint_qpos_indices[5]
         self.head_pitch_qpos = self.policy.joint_qpos_indices[6]
+        self.head_joint_qpos = [
+            int(self.model.jnt_qposadr[mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, name)])
+            for name in ("neck_pitch", "head_pitch", "head_yaw", "head_roll")
+        ]
 
     def reset(self) -> None:
         mujoco.mj_resetData(self.model, self.data)
@@ -232,6 +236,12 @@ class StandupReplay:
         tilt = _tilt_deg(self.data, self.trunk_body_id)
         neck_error = abs(float(self.data.qpos[self.neck_pitch_qpos] - DEFAULT_POSE[5]))
         head_error = abs(float(self.data.qpos[self.head_pitch_qpos] - DEFAULT_POSE[6]))
+        neck_max = float(np.max(np.abs(self.data.qpos[self.head_joint_qpos] - DEFAULT_POSE[5:9])))
+        # Free-joint translation is the root-link velocity in world coordinates;
+        # mj_objectVelocity(BODY) instead measures the body's inertial/COM frame.
+        velocity = self.data.qvel[self.trunk_qvel_adr:self.trunk_qvel_adr + 6]
+        lin_speed = float(np.linalg.norm(velocity[:2]))
+        ang_speed = float(np.linalg.norm(velocity[3:]))
         # A single scalar captures the actual acceptance contract at this step.
         valid = (
             height >= 0.10
@@ -251,6 +261,11 @@ class StandupReplay:
             "head_contact": head,
             "neck_pitch_error_deg": math.degrees(neck_error),
             "head_pitch_error_deg": math.degrees(head_error),
+            "neck_max_error_deg": math.degrees(neck_max),
+            "lin_speed_mps": lin_speed,
+            "ang_speed_radps": ang_speed,
+            "training_valid": bool(valid and neck_max <= math.radians(30.0)
+                                   and lin_speed <= 0.08 and ang_speed <= 0.20),
             "valid": valid,
         }
 

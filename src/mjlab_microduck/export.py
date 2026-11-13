@@ -9,7 +9,6 @@ convert by hand.
 :func:`run_export` directly so a published policy cannot skip this step.
 """
 
-import os
 import re
 import sys
 from dataclasses import asdict, dataclass
@@ -67,6 +66,20 @@ def _iteration_of(checkpoint_path: Path | None) -> int | None:
         return None
     match = re.search(r"model_(\d+)\.pt$", checkpoint_path.name)
     return int(match.group(1)) if match else None
+
+
+def export_runner_policy(runner, onnx_file: str | Path, source: str | None = None) -> Path:
+    """Export an already loaded runner through the same normalized deployment path.
+
+    Diagnostics use this before the first update, without creating a second
+    environment or reconstructing the actor by hand.
+    """
+    from mjlab.rl.exporter_utils import get_base_metadata, attach_metadata_to_onnx
+
+    path = Path(onnx_file).resolve()
+    runner.export_policy_to_onnx(str(path.parent), path.name)
+    attach_metadata_to_onnx(str(path), get_base_metadata(runner.env.unwrapped, run_path=source))
+    return path
 
 
 def run_export(task_id: str, cfg: ExportConfig) -> ExportResult:
@@ -255,16 +268,7 @@ def run_export(task_id: str, cfg: ExportConfig) -> ExportResult:
     # submodule of the policy's MLPModel (obs_normalization=True in RslRlModelCfg),
     # so export_policy_to_onnx emits actor(normalizer(obs)). No manual normalizer
     # handling needed (the old export_velocity_policy_as_onnx path is gone).
-    from mjlab.rl.exporter_utils import get_base_metadata, attach_metadata_to_onnx
-
-    onnx_path = os.path.abspath(cfg.onnx_file)
-    path = os.path.dirname(onnx_path)
-    filename = os.path.basename(onnx_path)
-
-    runner.export_policy_to_onnx(path, filename)
-
-    metadata = get_base_metadata(runner.env.unwrapped, run_path=cfg.checkpoint_file)
-    attach_metadata_to_onnx(onnx_path, metadata)
+    onnx_path = export_runner_policy(runner, cfg.onnx_file, str(resume_path) if resume_path else None)
 
     print(f"Written {onnx_path}")
 

@@ -29,20 +29,29 @@ def run_case(
     replay: StandupReplay,
     quat: tuple[float, float, float, float],
     joint_angles: np.ndarray | None = None,
+    *,
+    initial_height: float = 0.08,
+    protocol: str = "legacy",
 ) -> dict:
+    if protocol not in {"legacy", "training"}:
+        raise ValueError(f"unknown protocol: {protocol}")
+    if not math.isfinite(initial_height) or initial_height <= 0:
+        raise ValueError("initial_height must be positive and finite")
     replay.reset()
-    replay.data.qpos[replay.trunk_qpos_adr + 2] = 0.08
+    replay.data.qpos[replay.trunk_qpos_adr + 2] = initial_height
     replay.data.qpos[replay.trunk_qpos_adr + 3 : replay.trunk_qpos_adr + 7] = quat
     if joint_angles is not None:
         for index, qpos_idx in enumerate(replay.policy.joint_qpos_indices):
             replay.data.qpos[qpos_idx] = joint_angles[index]
     replay.data.qvel[:] = 0.0
+    replay.bam_ctrl.reset(replay.data.qpos)
     import mujoco
     mujoco.mj_forward(replay.model, replay.data)
 
     steps_5s = round(5.0 / CONTROL_DT)
     samples = []
-    for _ in range(2 * steps_5s + 1):
+    duration = 12.0 if protocol == "training" else 10.0
+    for _ in range(round(duration / CONTROL_DT) + 1):
         samples.append(replay._snapshot())
         replay._step()
 
@@ -55,8 +64,21 @@ def run_case(
             break
     hold = samples[steps_5s:]
     hold_valid = all(bool(sample["valid"]) for sample in hold)
+    success_s = None
+    if protocol == "training":
+        timing = evaluate_training_window(samples, CONTROL_DT)
+        first_recovery_s = timing["first_recovery_s"]
+        success_s = timing["success_s"]
+        hold_valid = success_s is not None
+        if success_s is not None:
+            terminal = round(success_s / CONTROL_DT)
+            samples = samples[:terminal + 1]
+            hold = samples[terminal - steps_5s + 1:]
     final = samples[-1]
     return {
+        "initial_height_m": initial_height,
+        "protocol": protocol,
+        "success_s": success_s,
         "first_recovery_s": first_recovery_s,
         "hold_valid": hold_valid,
         "pass": first_recovery_s is not None and hold_valid,
@@ -70,6 +92,32 @@ def run_case(
             sum(bool(sample["both_feet_contact"]) for sample in hold) / len(hold), 3
         ),
     }
+
+
+def evaluate_training_window(samples: list[dict], dt: float) -> dict:
+    """Mirror v6.3: confirm by 5 s; hold may restart, but must finish by 12 s.
+
+    samples[0] is the reset state; training evaluates only post-step states.
+    A success terminates the training episode, so later samples cannot undo it.
+    """
+    streak = hold = 0
+    recovered = success = None
+    for index, sample in enumerate(samples[1:], 1):
+        valid = bool(sample["training_valid"])
+        if recovered is None:
+            streak = streak + 1 if valid else 0
+            if streak >= round(0.4 / dt):
+                recovered = index * dt
+            elif index >= round(5.0 / dt):
+                break
+        else:
+            hold = hold + 1 if valid else 0
+            if hold >= round(5.0 / dt):
+                success = index * dt
+                break
+        if index >= round(12.0 / dt):
+            break
+    return {"first_recovery_s": recovered, "success_s": success}
 
 
 def main() -> int:

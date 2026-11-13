@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Bounded warm-start experiment with pre-update export and replay regression gates.
+
+Uses the registered PPO runner unchanged; its save hook exports/evaluates update
+1, 5, 10, ... and stops on regression. No cloud submissions or model uploads.
+CPU is supported for diagnosis; CPU throughput is not a GPU benchmark.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import types
+
+import numpy as np
+import torch
+
+
+def regression_reasons(baseline: dict, current: dict) -> list[str]:
+    reasons = []
+    if current["stand"]["valid_fraction"] + 1e-12 < baseline["stand"]["valid_fraction"]:
+        reasons.append("strict standing valid fraction decreased")
+    for band, values in baseline["angles"]["bands"].items():
+        for family, score in values["families"].items():
+            if current["angles"]["bands"][band]["families"][family]["passed"] < score["passed"]:
+                reasons.append(f"{band}/{family}: fewer recovery successes")
+    return reasons
+
+
+def evaluate(policy: Path, out: Path, cases: int, seed: int) -> dict:
+    scripts = Path(__file__).resolve().parent
+    results = {}
+    for name, script, extra in [
+        ("stand", "validate_stand_replay.py", []),
+        ("angles", "validate_angle_recovery_replay.py",
+         ["--bands", "3-5,5-15", "--cases-per-band", str(cases),
+          "--seed", str(seed), "--initialization", "tilt-aware"]),
+    ]:
+        target = out / f"{policy.stem}_{name}.json"
+        with (out / f"{policy.stem}_{name}.log").open("w") as log:
+            proc = subprocess.run(
+                [sys.executable, str(scripts / script), "--policy", str(policy),
+                 "--protocol", "training", "--json", str(target), *extra],
+                stdout=log, stderr=subprocess.STDOUT, cwd=scripts.parent, timeout=300,
+            )
+        if proc.returncode not in (0, 1) or not target.exists():
+            raise RuntimeError(f"{script} failed; see {policy.stem}_{name}.log")
+        results[name] = json.loads(target.read_text())
+    return results
+
+
+def actor_difference(reference: dict, current: dict) -> dict:
+    return {
+        group: max((float((current[k] - v).abs().max())
+                    for k, v in reference.items() if k.startswith(group)), default=0.0)
+        for group in ("mlp.", "obs_normalizer.", "distribution.")
+    }
+
+
+class RegressionDetected(RuntimeError):
+    pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--task", default="v6.10-FaceUpStand")
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--num-envs", type=int, default=64)
+    parser.add_argument("--iterations", type=int, default=5)
+    parser.add_argument("--learning-rate", type=float, default=None,
+                        help="Single-factor intervention: fixed learning rate; omit for original adaptive recipe")
+    parser.add_argument("--cases-per-band", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+    if not (1 <= args.iterations <= 50 and args.num_envs > 0 and args.cases_per_band > 0):
+        parser.error("require 1..50 iterations and positive environment/case counts")
+    if args.learning_rate is not None and not (0 < args.learning_rate <= 1e-3):
+        parser.error("learning rate must be in (0, 1e-3]")
+    checkpoint = args.checkpoint.resolve()
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=False)  # Never overwrite another experiment.
+
+    import mjlab.tasks  # registers project tasks and its warm-start loader
+    from mjlab.envs import ManagerBasedRlEnv
+    from mjlab.rl import RslRlVecEnvWrapper
+    from mjlab.rl.runner import MjlabOnPolicyRunner
+    from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
+    from mjlab_microduck.export import export_runner_policy
+
+    torch.set_num_threads(4)
+    torch.manual_seed(args.seed)
+    cfg = load_env_cfg(args.task)
+    cfg.scene.num_envs = args.num_envs
+    cfg.seed = args.seed
+    agent = load_rl_cfg(args.task)
+    agent.seed = args.seed
+    agent.logger = "tensorboard"
+    agent.upload_model = False
+    agent.save_interval = 1
+    if args.learning_rate is not None:
+        agent.algorithm.learning_rate = args.learning_rate
+        agent.algorithm.schedule = "fixed"
+    (out / "agent.json").write_text(json.dumps(asdict(agent), indent=2, default=str))
+    manifest = {
+        "task": args.task, "checkpoint": str(checkpoint),
+        "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+        "code_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        "code_dirty": bool(subprocess.check_output(["git", "diff", "--name-only"], text=True).strip()),
+        "seed": args.seed, "num_envs": args.num_envs, "max_updates": args.iterations,
+        "learning_rate": agent.algorithm.learning_rate, "schedule": agent.algorithm.schedule,
+        "status": "running", "evaluations": [],
+        "note": "model_0 is AFTER one update; before_update is the unmodified loaded actor",
+    }
+    repo = Path(__file__).resolve().parents[1]
+    tracked_sources = [Path(__file__).resolve(), *repo.joinpath("scripts").glob("validate_*replay.py"),
+                       repo / "src/mjlab_microduck/export.py",
+                       repo / "src/mjlab_microduck/tasks/mdp.py",
+                       repo / "src/mjlab_microduck/tasks/microduck_roll_env_cfg.py",
+                       repo / "src/mjlab_microduck/tasks/microduck_standup_env_cfg.py"]
+    manifest["source_sha256"] = {str(p.relative_to(repo)): hashlib.sha256(p.read_bytes()).hexdigest()
+                                 for p in tracked_sources}
+    report_path = out / "report.json"
+
+    def write_report():
+        report_path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+    write_report()
+    env = None
+    runner = None
+    try:
+        env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device), clip_actions=agent.clip_actions)
+        runner = load_runner_cls(args.task)(env, asdict(agent), str(out / "training"), args.device)
+        names = ("MICRODUCK_WARM_START", "MICRODUCK_ACTOR_ONLY_WARM_START")
+        previous = {name: os.environ.get(name) for name in names}
+        try:
+            for name in names:
+                os.environ[name] = "1"
+            runner.load(str(checkpoint), map_location=args.device)
+        finally:
+            for name, value in previous.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        actor = runner.alg.get_policy()
+        source = torch.load(checkpoint, map_location=args.device, weights_only=False)["actor_state_dict"]
+        loaded = actor.state_dict()
+        manifest["load_difference"] = actor_difference(source, loaded)
+        if any(manifest["load_difference"].values()):
+            raise RuntimeError("Actor changed during load, before any training")
+        reference = {k: v.detach().clone() for k, v in loaded.items()}
+        before = export_runner_policy(runner, out / "before_update.onnx", str(checkpoint))
+        # The velocity runner's extra automatic export expects an initialized
+        # logger. Save the initial checkpoint through its base implementation;
+        # the authoritative export was already written above.
+        MjlabOnPolicyRunner.save(runner, str(out / "before_update.pt"))
+        # Validate normalized Torch -> ONNX parity on identical actual env observations.
+        import onnxruntime as ort
+        probe = env.get_observations().to(args.device).clone()
+        with torch.inference_mode():
+            expected = actor(probe).cpu().numpy()
+        probe_array = torch.cat([probe[group] for group in actor.obs_groups], -1).cpu().numpy()
+        session = ort.InferenceSession(str(before), providers=["CPUExecutionProvider"])
+        actual = np.concatenate([session.run(None, {session.get_inputs()[0].name: row[None]})[0]
+                                 for row in probe_array])
+        manifest["export_max_abs_error"] = float(np.max(np.abs(expected - actual)))
+        manifest["probe_action_rms"] = float(np.sqrt(np.mean(expected ** 2)))
+        if not np.allclose(expected, actual, atol=1e-5, rtol=1e-5):
+            raise RuntimeError("Normalized Torch/ONNX outputs differ")
+        baseline = evaluate(before, out, args.cases_per_band, 66)
+        manifest["baseline"] = baseline
+        write_report()
+        saved_updates = set()
+        original_save = runner.save
+
+        def save_and_gate(self, path, infos=None):
+            original_save(path, infos)
+            updates = self.current_learning_iteration + 1
+            if updates in saved_updates or not (updates in (1, args.iterations) or updates % 5 == 0):
+                return
+            saved_updates.add(updates)
+            policy = export_runner_policy(self, out / f"after_{updates:04d}.onnx", str(path))
+            result = evaluate(policy, out, args.cases_per_band, 66)
+            reasons = regression_reasons(baseline, result)
+            with torch.inference_mode():
+                probe_actions = actor(probe).cpu().numpy()
+            manifest["evaluations"].append({
+                "updates": updates, "checkpoint": str(path), "replay": result,
+                "actor_difference": actor_difference(reference, actor.state_dict()),
+                "probe_action_rms": float(np.sqrt(np.mean(probe_actions ** 2))),
+                "probe_action_delta_rms": float(np.sqrt(np.mean((probe_actions - expected) ** 2))),
+                "regression_reasons": reasons,
+                "accepted": result["stand"]["pass"] and result["angles"]["pass"],
+            })
+            write_report()
+            print(f"[diagnosis] updates={updates}, regression={reasons}", flush=True)
+            if reasons:
+                raise RegressionDetected("; ".join(reasons))
+
+        runner.save = types.MethodType(save_and_gate, runner)
+        runner.learn(args.iterations, init_at_random_ep_len=False)
+        manifest["status"] = "completed"
+    except RegressionDetected as exc:
+        manifest["status"] = "stopped_on_regression"
+        manifest["reason"] = str(exc)
+    except KeyboardInterrupt:
+        manifest["status"] = "interrupted"
+        raise
+    except Exception as exc:
+        manifest["status"] = "error"
+        manifest["reason"] = str(exc)
+        raise
+    finally:
+        write_report()
+        if runner is not None and runner.logger.writer is not None:
+            runner.logger.writer.close()
+        if env is not None:
+            env.close()
+    print(report_path)
+    return 0 if manifest["status"] == "completed" else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,100 @@
+"""Lock the reset geometry and recovery deadline semantics against the MDP."""
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from validate_angle_recovery_replay import initial_height
+from validate_ground_recovery_replay import evaluate_training_window
+
+
+def test_tilt_height_covers_upright_ground_and_inverted():
+    assert initial_height(0, 0.08) == pytest.approx(0.115)
+    assert initial_height(90, 0.08) == pytest.approx(0.08)
+    assert initial_height(180, 0.08) == pytest.approx(0.08)
+    assert initial_height(5, 0.06) > 0.114
+
+
+def samples(valid_steps, total=600):
+    return [{"training_valid": i in valid_steps} for i in range(total + 1)]
+
+
+def test_initial_pose_is_not_counted_and_success_terminates():
+    result = evaluate_training_window(samples(range(0, 271)), 0.02)
+    assert result == {"first_recovery_s": 0.4, "success_s": 5.4}
+
+
+def test_confirmation_at_deadline_allowed_but_after_deadline_rejected():
+    assert evaluate_training_window(samples(range(231, 601)), 0.02)["success_s"] == 10.0
+    assert evaluate_training_window(samples(range(232, 601)), 0.02)["first_recovery_s"] is None
+
+
+def test_broken_hold_restarts_and_session_deadline_is_enforced():
+    good = set(range(1, 301)) | set(range(302, 601))
+    # Break the hold BEFORE completion, then accumulate a new full five seconds.
+    good.remove(200)
+    assert evaluate_training_window(samples(good), 0.02)["success_s"] == 11.02
+    good.remove(400)
+    assert evaluate_training_window(samples(good), 0.02)["success_s"] is None
+
+
+def test_tilt_profile_still_matches_training_configuration():
+    from mjlab_microduck.tasks.microduck_roll_env_cfg import make_microduck_v610_roll_env_cfg
+    cfg = make_microduck_v610_roll_env_cfg()
+    params = cfg.events["set_ground_state"].params
+    assert params["prone_z_min"] == 0.06
+    assert params["prone_z_max"] == 0.10
+    assert params["tilt_aware_z"] is True
+    assert cfg.rewards["v63_recovery"].params["ang_vel_max"] == 0.20
+    assert cfg.rewards["v63_recovery"].params["neck_joint_indices"] == [5, 6, 7, 8]
+
+
+def test_regression_gate_cannot_hide_lost_direction_in_total_score():
+    from copy import deepcopy
+    from diagnose_recovery_training import regression_reasons
+
+    base = {"stand": {"valid_fraction": 1.0}, "angles": {"bands": {
+        "3-5deg": {"families": {"face_up": {"passed": 4}, "side": {"passed": 0}}}
+    }}}
+    changed = deepcopy(base)
+    changed["angles"]["bands"]["3-5deg"]["families"]["face_up"]["passed"] = 3
+    changed["angles"]["bands"]["3-5deg"]["families"]["side"]["passed"] = 4
+    assert regression_reasons(base, changed) == ["3-5deg/face_up: fewer recovery successes"]
+    assert regression_reasons(base, base) == []
+
+
+@pytest.mark.parametrize("violation", ["yaw", "linear_speed", "angular_speed"])
+def test_strict_snapshot_catches_conditions_legacy_missed(monkeypatch, violation):
+    import mujoco
+    import validate_standup_replay as replay_module
+    from infer_policy import DEFAULT_POSE
+
+    replay = replay_module.StandupReplay.__new__(replay_module.StandupReplay)
+    repo = Path(__file__).resolve().parents[1]
+    replay.model = mujoco.MjModel.from_xml_path(str(repo / replay_module.MICRODUCK_XML))
+    replay.data = mujoco.MjData(replay.model)
+    replay.trunk_body_id = replay_module._body_id(replay.model, "trunk_base")
+    replay.floor_geom_id = 0
+    replay.left_foot_geom_id, replay.right_foot_geom_id = 1, 2
+    replay.head_geom_ids = {3}
+    replay.trunk_qvel_adr = 0
+    names = ("neck_pitch", "head_pitch", "head_yaw", "head_roll")
+    replay.head_joint_qpos = [int(replay.model.jnt_qposadr[mujoco.mj_name2id(
+        replay.model, mujoco.mjtObj.mjOBJ_JOINT, name)]) for name in names]
+    replay.neck_pitch_qpos, replay.head_pitch_qpos = replay.head_joint_qpos[:2]
+    replay.data.qpos[2] = 0.125
+    replay.data.qpos[replay.head_joint_qpos] = DEFAULT_POSE[5:9]
+    monkeypatch.setattr(replay_module, "_contacts_floor", lambda data, floor, geoms: 3 not in geoms)
+    mujoco.mj_forward(replay.model, replay.data)
+    assert replay._snapshot()["training_valid"]
+    if violation == "yaw":
+        replay.data.qpos[replay.head_joint_qpos[2]] += 0.6
+    elif violation == "linear_speed":
+        replay.data.qvel[0] = 0.09
+    else:
+        replay.data.qvel[3] = 0.21
+    mujoco.mj_forward(replay.model, replay.data)
+    snapshot = replay._snapshot()
+    assert snapshot["valid"]
+    assert not snapshot["training_valid"]
