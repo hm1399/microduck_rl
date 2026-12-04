@@ -66,3 +66,16 @@ MicroduckV610RollRlCfg.experiment_name = "v6.10-FaceUpStand"
 MicroduckV610RollRlCfg.run_name = "v6.10-FaceUpStand"
 MicroduckV610RollRlCfg.max_iterations = 50
 MicroduckV610RollRlCfg.save_interval = 50
+
+
+def apply_faceup_frontier_resets(cfg: ManagerBasedRlEnvCfg) -> None:
+    """Change only the v6.10 starting poses when comparing the original v6 actor."""
+    # The other 50% remain standing/push episodes. Among tilted starts,
+    # 3/8 rehearse three directions, 1/8 rehearse 20–21°, and 1/2 train 21–22.5°.
+    bands = (
+        dict(weight=3/8, tilt_min_deg=3.0, tilt_max_deg=15.0, face_down_prob=0.5, side_prob=1/3),
+        dict(weight=1/8, tilt_min_deg=20.0, tilt_max_deg=21.0, face_down_prob=0.0, side_prob=0.0),
+        dict(weight=1/2, tilt_min_deg=21.0, tilt_max_deg=22.5, face_down_prob=0.0, side_prob=0.0),
+    )
+    cfg.events["set_ground_state"].params["prone_orientation_bands"] = bands
+    cfg.curriculum["ground_state_mix"].params["param_stages"][0]["params"]["prone_orientation_bands"] = deepcopy(bands)

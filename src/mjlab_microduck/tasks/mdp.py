@@ -4613,6 +4613,7 @@ def set_random_v6_standup_state(
     tilt_aware_z: bool = False,
     upright_z: float = 0.115,
     track_v62_episode_type: bool = False,
+    prone_orientation_bands: tuple[dict, ...] | None = None,
 ):
     """Reset v6 into varied upright, sitting, and fallen states.
 
@@ -4672,15 +4673,28 @@ def set_random_v6_standup_state(
     if len(prone_ids) == 0:
         return
 
-    set_random_prone_orientation(
-        env,
-        prone_ids,
-        asset_cfg=asset_cfg,
-        face_down_prob=face_down_prob,
-        side_prob=side_prob,
-        tilt_min_deg=tilt_min_deg,
-        tilt_max_deg=tilt_max_deg,
-    )
+    if prone_orientation_bands is None:
+        set_random_prone_orientation(
+            env, prone_ids, asset_cfg=asset_cfg, face_down_prob=face_down_prob,
+            side_prob=side_prob, tilt_min_deg=tilt_min_deg, tilt_max_deg=tilt_max_deg,
+        )
+    else:
+        # Weights are conditional on the prone slice. Keep its original height,
+        # joint randomization and recovery/push episode bookkeeping below.
+        weights = [band["weight"] for band in prone_orientation_bands]
+        if not weights or min(weights) <= 0 or not math.isclose(sum(weights), 1.0):
+            raise ValueError("prone orientation weights must be positive and sum to one")
+        draw = torch.rand(len(prone_ids), device=env.device)
+        lower = 0.0
+        for band in prone_orientation_bands:
+            upper = lower + band["weight"]
+            ids = prone_ids[(draw >= lower) & (draw < upper)]
+            set_random_prone_orientation(
+                env, ids, asset_cfg=asset_cfg, face_down_prob=band["face_down_prob"],
+                side_prob=band["side_prob"], tilt_min_deg=band["tilt_min_deg"],
+                tilt_max_deg=band["tilt_max_deg"],
+            )
+            lower = upper
 
     z = torch.rand(len(prone_ids), device=env.device) * (prone_z_max - prone_z_min) + prone_z_min
     env.sim.data.qpos[prone_ids, 2] = z + _env_origin_z(env, prone_ids)

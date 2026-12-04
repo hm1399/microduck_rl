@@ -64,6 +64,57 @@ def test_regression_gate_cannot_hide_lost_direction_in_total_score():
     assert regression_reasons(base, base) == []
 
 
+def test_v6_frontier_uses_real_reset_quaternions_and_preserves_original_cfg():
+    from types import SimpleNamespace
+    import torch
+    from diagnose_recovery_training import reset_counts
+    from mjlab_microduck.tasks import mdp
+    from mjlab_microduck.tasks.microduck_roll_env_cfg import (
+        apply_faceup_frontier_resets, make_microduck_v610_roll_env_cfg,
+    )
+
+    cfg = make_microduck_v610_roll_env_cfg()
+    apply_faceup_frontier_resets(cfg)
+    params = cfg.events["set_ground_state"].params
+    assert params["prone_orientation_bands"] == cfg.curriculum["ground_state_mix"].params["param_stages"][0]["params"]["prone_orientation_bands"]
+    assert "prone_orientation_bands" not in make_microduck_v610_roll_env_cfg().events["set_ground_state"].params
+    n = 8192
+    class Scene(dict):
+        pass
+    scene = Scene(robot=SimpleNamespace(find_joints=lambda _: (list(range(14)), []),
+        data=SimpleNamespace(joint_pos_limits=torch.tensor([-2., 2.]).expand(n, 14, 2))))
+    scene.env_origins = torch.zeros(n, 3)
+    data = SimpleNamespace(qpos=torch.zeros(n, 21), qvel=torch.zeros(n, 20))
+    env = SimpleNamespace(device="cpu", scene=scene, sim=SimpleNamespace(data=data))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        mdp.set_random_v6_standup_state(env, torch.arange(n), **{**params, "track_v62_episode_type": False})
+    counts = reset_counts(data.qpos[:, 3:7])
+    targets = {"standing": 0.5, "rear_21_22p5": 0.25, "rear_20_21": 1/16,
+               "front_3_15": 1/16, "side_3_15": 1/16, "rear_3_15": 1/16}
+    assert counts["other"] == 0
+    for name, share in targets.items():
+        assert abs(counts[name]/n - share) < 0.025
+    print("observed reset counts", counts)
+
+
+def test_new_recovery_cannot_hide_a_lost_21_degree_start_or_a_failed_holdout_seed():
+    from copy import deepcopy
+    from diagnose_recovery_training import frontier_passes, regression_reasons
+    base = {"stand": {"valid_fraction": 1., "pass": True}, "angles": {"bands": {}, "pass": True,
+            "faceup_boundary": {s: {"passed": v} for s, v in zip(("67", "68", "69", "70"), (4, 4, 0, 0))}}}
+    result = deepcopy(base)
+    groups = result["angles"]["faceup_boundary"]
+    groups["69"]["passed"] = 8
+    groups["70"]["passed"] = 5
+    assert not frontier_passes(base, result)
+    groups["70"]["passed"] = 6
+    assert frontier_passes(base, result)
+    groups["67"]["passed"] = 3
+    assert not frontier_passes(base, result)
+    assert regression_reasons(base, result) == ["21deg/seed67: fewer recovery successes"]
+
+
 @pytest.mark.parametrize("violation", ["yaw", "linear_speed", "angular_speed"])
 def test_strict_snapshot_catches_conditions_legacy_missed(monkeypatch, violation):
     import mujoco

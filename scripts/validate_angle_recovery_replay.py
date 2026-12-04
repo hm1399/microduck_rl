@@ -39,6 +39,22 @@ def quat_yaw_tilt(yaw: float, tilt_deg: float, family: str, sign: float = 1.0) -
     return (ct * cy, sign * st * cy, sign * st * sy, ct * sy)
 
 
+def faceup_boundary(replay: StandupReplay) -> dict:
+    groups = {}
+    for tilt, seed, count in ((21.0, 67, 4), (21.0, 68, 4), (22.5, 69, 8), (22.5, 70, 8)):
+        yaw_rng = np.random.default_rng(seed)
+        height_rng = np.random.default_rng(seed + 10000)
+        cases = []
+        for index in range(count):
+            yaw = float(yaw_rng.uniform(-math.pi, math.pi))
+            floor = float(height_rng.uniform(0.06, 0.10))
+            result = run_case(replay, quat_yaw_tilt(yaw, tilt, "face_up"),
+                              initial_height=initial_height(tilt, floor), protocol="training")
+            cases.append(dict(index=index, yaw_rad=yaw, floor_height_m=floor, **result))
+        groups[str(seed)] = dict(tilt_deg=tilt, cases=cases, **summarize_cases(cases))
+    return groups
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", type=Path, required=True)
@@ -49,9 +65,15 @@ def main() -> int:
     parser.add_argument("--json", type=Path, default=None)
     parser.add_argument("--initialization", choices=("fixed-low", "tilt-aware"), default="fixed-low")
     parser.add_argument("--protocol", choices=("legacy", "training"), default="legacy")
+    parser.add_argument("--projected-gravity", action="store_true")
+    parser.add_argument("--faceup-boundary", action="store_true",
+                        help="Also test 21° retention and independent 22.5° starts (seeds 67–70).")
     parser.add_argument("--families", nargs="+", choices=("face_down", "face_up", "side"),
                         default=["face_down", "face_up", "side"])
     args = parser.parse_args()
+    if args.faceup_boundary and (args.protocol != "training" or args.initialization != "tilt-aware"
+                                 or not args.projected_gravity):
+        parser.error("the face-up boundary uses training timing, tilt-aware height and projected gravity")
     if args.cases_per_band <= 0:
         raise SystemExit("cases-per-band must be positive")
     selected_bands = BANDS
@@ -73,6 +95,7 @@ def main() -> int:
         recovery_s=5.0,
         hold_s=5.0,
         push_speed=0.0,
+        use_projected_gravity=args.projected_gravity,
     )
     rng = np.random.default_rng(args.seed)
     # Independent stream preserves the historical yaw/angle cases exactly.
@@ -110,6 +133,7 @@ def main() -> int:
         "seed": args.seed,
         "initialization": args.initialization,
         "protocol": args.protocol,
+        "replay_observation": "projected_gravity" if args.projected_gravity else "raw_accelerometer",
         "initialization_parameters": {"prone_z_range": [0.06, 0.10], "upright_z": 0.115,
                                       "joints": "HOME", "velocity": "zero"},
         "scope": "CPU BAM nominal physics; reset height and success timing only, not training DR/noise",
@@ -119,6 +143,8 @@ def main() -> int:
         "pass_rate": passed / total,
         "pass": passed == total,
     }
+    if args.faceup_boundary:
+        payload["faceup_boundary"] = faceup_boundary(replay)
     print(f"TOTAL {passed}/{total} ({passed / total:.1%})")
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)

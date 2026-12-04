@@ -29,24 +29,59 @@ def regression_reasons(baseline: dict, current: dict) -> list[str]:
         for family, score in values["families"].items():
             if current["angles"]["bands"][band]["families"][family]["passed"] < score["passed"]:
                 reasons.append(f"{band}/{family}: fewer recovery successes")
+    if baseline["stand"].get("pass") and not current["stand"]["pass"]:
+        reasons.append("strict standing no longer passes")
+    for seed in ("67", "68"):
+        previous = baseline["angles"].get("faceup_boundary", {}).get(seed)
+        if previous and current["angles"]["faceup_boundary"][seed]["passed"] < previous["passed"]:
+            reasons.append(f"21deg/seed{seed}: fewer recovery successes")
     return reasons
 
 
-def evaluate(policy: Path, out: Path, cases: int, seed: int) -> dict:
+def frontier_passes(baseline: dict, current: dict) -> bool:
+    previous = baseline["angles"]["faceup_boundary"]
+    boundary = current["angles"]["faceup_boundary"]
+    return (current["stand"]["pass"] and current["angles"]["pass"]
+            and all(boundary[s]["passed"] == 4 for s in ("67", "68"))
+            and all(boundary[s]["passed"] >= 6 and boundary[s]["passed"] > previous[s]["passed"]
+                    for s in ("69", "70")))
+
+
+def reset_counts(quat: torch.Tensor) -> dict:
+    """Count actual initialized trunk orientations before the first rollout."""
+    w, x, y, z = quat.detach().cpu().unbind(1)
+    pitch = 2 * (w*y - x*z)
+    roll = 2 * (w*x + y*z)
+    tilt = torch.rad2deg(torch.acos((1 - 2*(x*x + y*y)).clamp(-1, 1)))
+    standing = tilt < 0.1
+    low = (tilt >= 2.99) & (tilt <= 15.01)
+    side = roll.abs() > pitch.abs()
+    groups = {
+        "standing": standing, "front_3_15": low & ~side & (pitch > 0),
+        "rear_3_15": low & ~side & (pitch < 0), "side_3_15": low & side,
+        "rear_20_21": ~side & (pitch < 0) & (tilt >= 19.999) & (tilt < 21),
+        "rear_21_22p5": ~side & (pitch < 0) & (tilt >= 21) & (tilt <= 22.501),
+    }
+    counts = {name: int(mask.sum()) for name, mask in groups.items()}
+    return {**counts, "other": len(quat) - sum(counts.values()), "total": len(quat)}
+
+
+def evaluate(policy: Path, out: Path, cases: int, seed: int, frontier: bool = False) -> dict:
     scripts = Path(__file__).resolve().parent
     results = {}
     for name, script, extra in [
         ("stand", "validate_stand_replay.py", []),
         ("angles", "validate_angle_recovery_replay.py",
          ["--bands", "3-5,5-15", "--cases-per-band", str(cases),
-          "--seed", str(seed), "--initialization", "tilt-aware"]),
+          "--seed", str(seed), "--initialization", "tilt-aware", *(["--faceup-boundary"] if frontier else [])]),
     ]:
         target = out / f"{policy.stem}_{name}.json"
         with (out / f"{policy.stem}_{name}.log").open("w") as log:
             proc = subprocess.run(
                 [sys.executable, str(scripts / script), "--policy", str(policy),
-                 "--protocol", "training", "--json", str(target), *extra],
-                stdout=log, stderr=subprocess.STDOUT, cwd=scripts.parent, timeout=300,
+                 "--protocol", "training", "--json", str(target),
+                 *(["--projected-gravity"] if frontier else []), *extra],
+                stdout=log, stderr=subprocess.STDOUT, cwd=scripts.parent, timeout=600,
             )
         if proc.returncode not in (0, 1) or not target.exists():
             raise RuntimeError(f"{script} failed; see {policy.stem}_{name}.log")
@@ -77,12 +112,16 @@ def main() -> int:
     parser.add_argument("--learning-rate", type=float, default=None,
                         help="Single-factor intervention: fixed learning rate; omit for original adaptive recipe")
     parser.add_argument("--cases-per-band", type=int, default=4)
+    parser.add_argument("--frontier-arm", choices=("control", "candidate"),
+                        help="Original v6 comparison with projected gravity and fixed 21°/22.5° acceptance.")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     if not (1 <= args.iterations <= 50 and args.num_envs > 0 and args.cases_per_band > 0):
         parser.error("require 1..50 iterations and positive environment/case counts")
     if args.learning_rate is not None and not (0 < args.learning_rate <= 1e-3):
         parser.error("learning rate must be in (0, 1e-3]")
+    if args.frontier_arm and (args.task != "v6.10-FaceUpStand" or args.cases_per_band != 12):
+        parser.error("the v6 frontier requires v6.10-FaceUpStand and 12 cases per direction/band")
     checkpoint = args.checkpoint.resolve()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)  # Never overwrite another experiment.
@@ -97,6 +136,9 @@ def main() -> int:
     torch.set_num_threads(4)
     torch.manual_seed(args.seed)
     cfg = load_env_cfg(args.task)
+    if args.frontier_arm == "candidate":
+        from mjlab_microduck.tasks.microduck_roll_env_cfg import apply_faceup_frontier_resets
+        apply_faceup_frontier_resets(cfg)
     cfg.scene.num_envs = args.num_envs
     cfg.seed = args.seed
     agent = load_rl_cfg(args.task)
@@ -127,15 +169,20 @@ def main() -> int:
     manifest["source_sha256"] = {str(p.relative_to(repo)): hashlib.sha256(p.read_bytes()).hexdigest()
                                  for p in tracked_sources}
     report_path = out / "report.json"
+    if args.frontier_arm:
+        manifest.update(frontier_arm=args.frontier_arm, reset_parameters=cfg.events["set_ground_state"].params,
+                        replay_observation="projected_gravity")
 
     def write_report():
-        report_path.write_text(json.dumps(manifest, indent=2) + "\n")
+        report_path.write_text(json.dumps(manifest, indent=2, default=str) + "\n")
 
     write_report()
     env = None
     runner = None
     try:
         env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device), clip_actions=agent.clip_actions)
+        if args.frontier_arm:
+            manifest["initial_reset_counts"] = reset_counts(env.unwrapped.sim.data.qpos[:, 3:7])
         runner = load_runner_cls(args.task)(env, asdict(agent), str(out / "training"), args.device)
         names = ("MICRODUCK_WARM_START", "MICRODUCK_ACTOR_ONLY_WARM_START")
         previous = {name: os.environ.get(name) for name in names}
@@ -170,11 +217,14 @@ def main() -> int:
         session = ort.InferenceSession(str(before), providers=["CPUExecutionProvider"])
         actual = np.concatenate([session.run(None, {session.get_inputs()[0].name: row[None]})[0]
                                  for row in probe_array])
+        manifest["actor_input_output"] = [int(probe_array.shape[1]), int(actual.shape[1])]
+        if manifest["actor_input_output"] != [61, 14]:
+            raise RuntimeError("Unexpected actor observation/action dimensions")
         manifest["export_max_abs_error"] = float(np.max(np.abs(expected - actual)))
         manifest["probe_action_rms"] = float(np.sqrt(np.mean(expected ** 2)))
         if not np.allclose(expected, actual, atol=1e-5, rtol=1e-5):
             raise RuntimeError("Normalized Torch/ONNX outputs differ")
-        baseline = evaluate(before, out, args.cases_per_band, 66)
+        baseline = evaluate(before, out, args.cases_per_band, 66, bool(args.frontier_arm))
         manifest["baseline"] = baseline
         write_report()
         saved_updates = set()
@@ -187,7 +237,7 @@ def main() -> int:
                 return
             saved_updates.add(updates)
             policy = export_runner_policy(self, out / f"after_{updates:04d}.onnx", str(path))
-            result = evaluate(policy, out, args.cases_per_band, 66)
+            result = evaluate(policy, out, args.cases_per_band, 66, bool(args.frontier_arm))
             reasons = regression_reasons(baseline, result)
             with torch.inference_mode():
                 probe_actions = actor(probe).cpu().numpy()
@@ -197,7 +247,8 @@ def main() -> int:
                 "probe_action_rms": float(np.sqrt(np.mean(probe_actions ** 2))),
                 "probe_action_delta_rms": float(np.sqrt(np.mean((probe_actions - expected) ** 2))),
                 "regression_reasons": reasons,
-                "accepted": result["stand"]["pass"] and result["angles"]["pass"],
+                "accepted": (frontier_passes(baseline, result) if args.frontier_arm
+                             else result["stand"]["pass"] and result["angles"]["pass"]),
             })
             write_report()
             print(f"[diagnosis] updates={updates}, regression={reasons}", flush=True)
