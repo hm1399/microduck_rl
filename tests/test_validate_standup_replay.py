@@ -3,9 +3,11 @@
 import importlib.util
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import mujoco
 import numpy as np
+import pytest
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -63,3 +65,23 @@ def test_contact_and_tilt_helpers_use_scene_geometry():
     assert isinstance(mod._contacts_floor(data, floor, {foot}), bool)
     trunk = mod._body_id(model, "trunk_base")
     assert np.isfinite(mod._tilt_deg(data, trunk))
+
+
+@pytest.mark.parametrize(("options", "gravity_after_acceleration"), [
+    ({}, [-1.0, 0.0, 0.0]),
+    ({"use_projected_gravity": True}, [0.0, 0.0, -1.0]),
+])
+def test_replay_gravity_slots_at_fixed_posture(monkeypatch, options, gravity_after_acceleration):
+    mod = _module()
+    monkeypatch.setattr("infer_policy.ort.InferenceSession", MagicMock())
+    replay = mod.StandupReplay(
+        policy_path=Path("stand.onnx"), scene_path=REPO / mod.MICRODUCK_XML,
+        vin=7.4, vin_drop_gain=0.1, kp_fw=200.0, action_scale=1.0,
+        prepare_s=1.0, recovery_s=5.0, hold_s=5.0, push_speed=0.0, **options,
+    )
+    replay.reset()
+    accel = replay.data.sensor("imu_accel").data
+    accel[:] = [0.0, 0.0, 9.81]
+    np.testing.assert_allclose(replay.policy.get_observations()[3:6], [0.0, 0.0, -1.0])
+    accel[:] = [9.81, 0.0, 0.0]
+    np.testing.assert_allclose(replay.policy.get_observations()[3:6], gravity_after_acceleration)

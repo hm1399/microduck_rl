@@ -21,6 +21,8 @@ def main() -> int:
     parser.add_argument("--settle-s", type=float, default=1.0)
     parser.add_argument("--json", type=Path, default=None)
     parser.add_argument("--protocol", choices=("legacy", "training"), default="legacy")
+    parser.add_argument("--projected-gravity", action="store_true",
+                        help="Use the posture-derived gravity input used by training and the viewer.")
     args = parser.parse_args()
     if args.seconds <= 0 or args.settle_s < 0 or args.settle_s >= args.seconds:
         raise SystemExit("require seconds > 0 and 0 <= settle-s < seconds")
@@ -36,6 +38,7 @@ def main() -> int:
         recovery_s=1.0,
         hold_s=1.0,
         push_speed=0.0,
+        use_projected_gravity=args.projected_gravity,
     )
     replay.reset()
     steps = round(args.seconds / CONTROL_DT)
@@ -54,6 +57,9 @@ def main() -> int:
         "seconds": args.seconds,
         "settle_s": args.settle_s,
         "protocol": args.protocol,
+        "replay_observation": "projected_gravity" if replay.policy.use_projected_gravity else "raw_accelerometer",
+        "valid_samples": sum(valid),
+        "evaluated_samples": len(valid),
         "valid_fraction": sum(valid) / len(valid),
         "both_feet_fraction": sum(both_feet) / len(both_feet),
         "head_contact_fraction": sum(head_contacts) / len(head_contacts),

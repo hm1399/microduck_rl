@@ -128,6 +128,9 @@ def main() -> int:
     parser.add_argument("--random-cases", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--random-joints", action="store_true")
+    parser.add_argument("--protocol", choices=("legacy", "training"), default="legacy")
+    parser.add_argument("--projected-gravity", action="store_true",
+                        help="Use the posture-derived gravity input used by training and the viewer.")
     args = parser.parse_args()
     if args.random_cases < 0:
         raise SystemExit("random-cases must be >= 0")
@@ -142,6 +145,7 @@ def main() -> int:
         recovery_s=5.0,
         hold_s=5.0,
         push_speed=0.0,
+        use_projected_gravity=args.projected_gravity,
     )
     cases = [(name, (quat, None)) for name, quat in CASES.items()]
     rng = np.random.default_rng(args.seed)
@@ -160,17 +164,21 @@ def main() -> int:
 
     results = {}
     for name, (quat, joint_angles) in cases:
-        result = run_case(replay, quat, joint_angles=joint_angles)
+        result = run_case(replay, quat, joint_angles=joint_angles, protocol=args.protocol)
         results[name] = result
+        recovery_s = result["first_recovery_s"]
+        recovery_label = "unconfirmed" if recovery_s is None else f"{recovery_s:.2f}s"
         print(
             f"{'PASS' if result['pass'] else 'FAIL':4} {name:12} "
-            f"recover={result['first_recovery_s']}s "
+            f"recover={recovery_label} "
             f"final_tilt={result['final_tilt_deg']:.1f}deg "
             f"head_hold={result['head_contact_ratio_hold']:.0%} "
             f"feet_hold={result['both_feet_ratio_hold']:.0%}"
         )
     payload = {
         "policy": str(args.policy),
+        "protocol": args.protocol,
+        "replay_observation": "projected_gravity" if replay.policy.use_projected_gravity else "raw_accelerometer",
         "seed": args.seed,
         "random_cases": args.random_cases,
         "random_joints": args.random_joints,

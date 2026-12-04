@@ -152,6 +152,8 @@ class StandupReplay:
         recovery_s: float,
         hold_s: float,
         push_speed: float,
+        *,
+        use_projected_gravity: bool = False,
     ) -> None:
         bam_model = load_bam_model(kp_fw, vin, None)
         self.model, self.data, self.bam_ctrl, _ = load_mujoco_with_bam(
@@ -164,6 +166,7 @@ class StandupReplay:
             action_scale=action_scale,
             bam_ctrl=self.bam_ctrl,
             new_cmd_obs=True,
+            use_projected_gravity=use_projected_gravity,
         )
         self.policy.set_vel_cmd(0.0, 0.0, 0.0)
 
