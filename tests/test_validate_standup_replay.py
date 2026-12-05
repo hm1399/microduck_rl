@@ -90,6 +90,22 @@ def test_faceup_takeover_clock_and_floor_contact(monkeypatch, settled, takeover_
         assert result["takeover"]["tilt_deg"] == pytest.approx(90.0, abs=1.0)
 
 
+def test_grounded_joint_variant_keeps_its_targets_until_takeover(monkeypatch):
+    mod = _module()
+    from validate_ground_recovery_replay import CASES, run_case
+    monkeypatch.setattr("infer_policy.ort.InferenceSession", MagicMock())
+    replay = mod.StandupReplay(Path("stand.onnx"), REPO / mod.MICRODUCK_XML,
+                               7.4, 0.1, 200.0, 1.0, 1.0, 5.0, 5.0, 0.0)
+    monkeypatch.setattr(replay.policy, "infer", lambda: np.zeros(14))
+    targets = replay.policy.default_pose.copy()
+    ankle = int(replay.model.joint("left_ankle").qposadr.item())
+    targets[list(replay.policy.joint_qpos_indices).index(ankle)] += 0.15
+    original = run_case(replay, CASES["face_up"], protocol="training", settled=True)
+    variant = run_case(replay, CASES["face_up"], targets, protocol="training", settled=True)
+    assert variant["takeover"]["head_contact"]
+    assert variant["takeover"]["qpos"][ankle] - original["takeover"]["qpos"][ankle] > 0.10
+
+
 def test_bam_replay_reset_restores_first_solve_after_other_case(monkeypatch):
     mod = _module()
     monkeypatch.setattr("infer_policy.ort.InferenceSession", MagicMock())

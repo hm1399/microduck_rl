@@ -2,7 +2,7 @@
 """Evaluate true face-down, face-up, and side-ground recovery for a policy.
 
 The standard starts release HOME joints from 8 cm with zero initial velocity.
-With --settled, HOME targets hold for 2 s before timing starts on the ground.
+With --settled, the starting joint targets hold for 2 s before timing starts on the ground.
 Recovery requires 0.4 s of strict standing by 5 s and a subsequent 5 s hold.
 """
 from __future__ import annotations
@@ -26,9 +26,9 @@ CASES = {
 }
 
 
-def settle_on_floor(replay: StandupReplay) -> dict:
-    """Hold HOME under normal gravity for 2 s; verify a quiet, grounded start before policy takeover."""
-    replay.policy.set_position_targets(replay.policy.default_pose)
+def settle_on_floor(replay: StandupReplay, joint_angles: np.ndarray | None = None) -> dict:
+    """Hold the chosen joint targets under gravity and verify quiet floor contact before timing."""
+    replay.policy.set_position_targets(replay.policy.default_pose if joint_angles is None else joint_angles)
     total_steps = round(2.0 / CONTROL_DT)
     quiet_steps = round(0.2 / CONTROL_DT)
     lin_speeds, ang_speeds = [], []
@@ -72,7 +72,7 @@ def run_case(
     replay.data.qvel[:] = 0.0
     replay.bam_ctrl.reset(replay.data.qpos)
     mujoco.mj_forward(replay.model, replay.data)
-    takeover = settle_on_floor(replay) if settled else None
+    takeover = settle_on_floor(replay, joint_angles) if settled else None
 
     steps_5s = round(5.0 / CONTROL_DT)
     samples = []
@@ -158,7 +158,7 @@ def main() -> int:
     parser.add_argument("--protocol", choices=("legacy", "training"), default="legacy")
     parser.add_argument("--projected-gravity", action="store_true",
                         help="Use the posture-derived gravity input used by training and the viewer.")
-    parser.add_argument("--settled", action="store_true", help="Hold HOME for 2 s and verify floor contact before starting the policy clock")
+    parser.add_argument("--settled", action="store_true", help="Hold starting joint targets for 2 s and verify floor contact before starting the policy clock")
     args = parser.parse_args()
     if args.random_cases < 0:
         raise SystemExit("random-cases must be >= 0")
