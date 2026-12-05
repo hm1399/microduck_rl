@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Bounded warm-start experiment with pre-update export and replay regression gates.
 
-The save hook exports and evaluates every update when checking retention, and
-stops on regression. Otherwise it evaluates update 1, every fifth and the last.
+The default retention gate stops on regression. A trend segment instead queues
+independent CPU replays of every export while PPO keeps training on the GPU.
 CPU is supported for diagnosis; CPU throughput is not a GPU benchmark.
 """
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict
 import hashlib
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import subprocess
@@ -158,6 +160,10 @@ def main() -> int:
                         help="Check old paired starts and the 22-degree target after every update")
     parser.add_argument("--retention-reference", type=Path,
                         help="Use the exact protected starts from a previously verified original-policy replay")
+    parser.add_argument("--retention-trend", action="store_true",
+                        help="Score every checkpoint, allow temporary regressions, and stop at the segment limit")
+    parser.add_argument("--resume-segment", type=Path,
+                        help="Continue this same trend recipe from a full post-update segment checkpoint")
     parser.add_argument("--initial-std-scale", type=float, default=1.0,
                         help="Multiply the checkpoint's action standard deviations once before the first rollout")
     parser.add_argument("--frontier-arm", choices=("control", "candidate"),
@@ -180,6 +186,10 @@ def main() -> int:
         parser.error("--check-retention needs the frontier replay with projected gravity")
     if args.retention_reference and not args.check_retention:
         parser.error("--retention-reference requires --check-retention")
+    if args.retention_trend and (not args.retention_reference or args.task != "v6.11-FaceUpStand"):
+        parser.error("--retention-trend requires the v6.11 task and its fixed retention reference")
+    if args.resume_segment and not args.retention_trend:
+        parser.error("--resume-segment requires --retention-trend")
     if not (0 < args.initial_std_scale <= 1):
         parser.error("--initial-std-scale must be in (0, 1]")
     if args.steps_per_env is not None and args.steps_per_env < 1:
@@ -247,12 +257,44 @@ def main() -> int:
         protected_start_score(fixed_reference, fixed_reference)
         manifest["retention_reference_sha256"] = hashlib.sha256(raw).hexdigest()
 
+    segment_recipe = {
+        "task": args.task, "original_sha256": manifest["checkpoint_sha256"], "seed": args.seed,
+        "num_envs": args.num_envs, "steps_per_env": agent.num_steps_per_env, "learning_rate": agent.algorithm.learning_rate,
+        "schedule": agent.algorithm.schedule, "initial_std_scale": args.initial_std_scale,
+        "roster_sha256": manifest.get("retention_reference_sha256"),
+    }
+    if args.retention_trend:
+        manifest["segment_recipe"] = segment_recipe
+
     def write_report():
-        report_path.write_text(json.dumps(manifest, indent=2, default=str) + "\n")
+        tmp = report_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(manifest, indent=2, default=str, allow_nan=False) + "\n")
+        tmp.replace(report_path)
 
     write_report()
     env = None
     runner = None
+    pool = None
+    pending = {}
+
+    def queue_replay(policy, entry):
+        from validate_faceup_frontier_replay import score_trend_snapshot
+        target = out / f"{policy.stem}_trend.json"
+        entry["replay_status"] = "queued"
+        pending[pool.submit(score_trend_snapshot, policy, fixed_reference, target)] = entry
+
+    def collect_replays(*, wait=False):
+        for future, entry in list(pending.items()):
+            if not (wait or future.done()):
+                continue
+            score = future.result()
+            entry.update(replay_status="complete", score=score)
+            del pending[future]
+            print(f"[trend] update {entry['updates']}: retained {score['protected']['passed']}/"
+                  f"{score['protected']['total']}, 22deg {score['rear22']['passed']}/{score['rear22']['total']}, "
+                  f"90deg {sum(score['ground'].values())}/{len(score['ground'])}", flush=True)
+            write_report()
+
     try:
         env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device), clip_actions=agent.clip_actions)
         if args.frontier_arm:
@@ -260,10 +302,21 @@ def main() -> int:
         runner = load_runner_cls(args.task)(env, asdict(agent), str(out / "training"), args.device)
         names = ("MICRODUCK_WARM_START", "MICRODUCK_ACTOR_ONLY_WARM_START")
         previous = {name: os.environ.get(name) for name in names}
+        loaded_path = args.resume_segment.resolve() if args.resume_segment else checkpoint
         try:
             for name in names:
-                os.environ[name] = "1"
-            runner.load(str(checkpoint), map_location=args.device)
+                os.environ[name] = "0" if args.resume_segment else "1"
+            infos = runner.load(str(loaded_path), map_location=args.device)
+            if args.resume_segment:
+                if infos.get("faceup_segment_recipe") != segment_recipe:
+                    raise ValueError("Checkpoint does not match this trend segment's training recipe")
+                # rsl_rl saves the zero-based index of the update just completed,
+                # and learn() starts at the supplied index, inclusively.
+                runner.current_learning_iteration += 1
+                if env.unwrapped.common_step_counter != runner.current_learning_iteration * agent.num_steps_per_env:
+                    raise ValueError("Restored curriculum step and update index disagree")
+                manifest["resumed_sha256"] = hashlib.sha256(loaded_path.read_bytes()).hexdigest()
+                manifest["note"] = "Full same-task resume; starting physics states are reset in a new session"
         finally:
             for name, value in previous.items():
                 if value is None:
@@ -271,16 +324,16 @@ def main() -> int:
                 else:
                     os.environ[name] = value
         actor = runner.alg.get_policy()
-        source = torch.load(checkpoint, map_location=args.device, weights_only=False)["actor_state_dict"]
+        source = torch.load(loaded_path, map_location=args.device, weights_only=False)["actor_state_dict"]
         loaded = actor.state_dict()
         manifest["load_difference"] = actor_difference(source, loaded)
         if any(manifest["load_difference"].values()):
             raise RuntimeError("Actor changed during load, before any training")
-        if args.initial_std_scale != 1.0:
+        if args.initial_std_scale != 1.0 and not args.resume_segment:
             manifest["initial_exploration"] = scale_initial_action_std(actor, args.initial_std_scale)
             manifest["note"] = "before_update contains the original deterministic actor with the recorded initial exploration scale"
         reference = {k: v.detach().clone() for k, v in loaded.items()}
-        before = export_runner_policy(runner, out / "before_update.onnx", str(checkpoint))
+        before = export_runner_policy(runner, out / "before_update.onnx", str(loaded_path))
         # The velocity runner's extra automatic export expects an initialized
         # logger. Save the initial checkpoint through its base implementation;
         # the authoritative export was already written above.
@@ -301,24 +354,39 @@ def main() -> int:
         manifest["probe_action_rms"] = float(np.sqrt(np.mean(expected ** 2)))
         if not np.allclose(expected, actual, atol=1e-5, rtol=1e-5):
             raise RuntimeError("Normalized Torch/ONNX outputs differ")
-        baseline = evaluate(before, out, args.cases_per_band, 66, bool(args.frontier_arm),
-                            retention=args.check_retention)
-        gate_baseline = baseline
-        if fixed_reference is not None:
-            baseline["protected_starts"] = protected_start_score(fixed_reference, baseline["retention"])
-            gate_baseline = {**baseline, "retention": fixed_reference}
+        if args.retention_trend:
+            pool = ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context("spawn"))
+            baseline = {"updates": runner.current_learning_iteration}
+            queue_replay(before, baseline)
+        else:
+            baseline = evaluate(before, out, args.cases_per_band, 66, bool(args.frontier_arm),
+                                retention=args.check_retention)
+            gate_baseline = baseline
+            if fixed_reference is not None:
+                baseline["protected_starts"] = protected_start_score(fixed_reference, baseline["retention"])
+                gate_baseline = {**baseline, "retention": fixed_reference}
         manifest["baseline"] = baseline
         write_report()
         saved_updates = set()
         original_save = runner.save
 
         def save_and_gate(self, path, infos=None):
+            if args.retention_trend:
+                infos = {**(infos or {}), "faceup_segment_recipe": segment_recipe}
             original_save(path, infos)
             updates = self.current_learning_iteration + 1
             if updates in saved_updates or not (args.check_retention or updates in (1, args.iterations) or updates % 5 == 0):
                 return
             saved_updates.add(updates)
             policy = export_runner_policy(self, out / f"after_{updates:04d}.onnx", str(path))
+            if args.retention_trend:
+                collect_replays()
+                entry = {"updates": updates, "checkpoint": str(path), "policy": policy.name}
+                manifest["evaluations"].append(entry)
+                queue_replay(policy, entry)
+                write_report()
+                print(f"[trend] saved update {updates} and queued its replay", flush=True)
+                return
             result = evaluate(policy, out, args.cases_per_band, 66, bool(args.frontier_arm),
                               retention=args.check_retention)
             if fixed_reference is not None:
@@ -342,6 +410,7 @@ def main() -> int:
 
         runner.save = types.MethodType(save_and_gate, runner)
         runner.learn(args.iterations, init_at_random_ep_len=False)
+        collect_replays(wait=True)
         manifest["status"] = "completed"
     except RegressionDetected as exc:
         manifest["status"] = "stopped_on_regression"
@@ -354,6 +423,8 @@ def main() -> int:
         manifest["reason"] = str(exc)
         raise
     finally:
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
         write_report()
         if runner is not None and runner.logger.writer is not None:
             runner.logger.writer.close()

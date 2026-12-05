@@ -1,5 +1,6 @@
 """Replay paired rear tilts in local MuJoCo and flag previously solved cases that are lost."""
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -7,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from validate_angle_recovery_replay import initial_height, quat_yaw_tilt
-from validate_ground_recovery_replay import run_case
+from validate_ground_recovery_replay import CASES as GROUND_STARTS, run_case
 from validate_standup_replay import MICRODUCK_XML, StandupReplay
 
 
@@ -18,7 +19,7 @@ SEEDS = (71, 72)
 CASES = 8
 
 
-def evaluate(policy: Path) -> dict:
+def evaluate(policy: Path, *, angles=ANGLES, include_ground: bool = False) -> dict:
     replay = StandupReplay(
         policy, TRAIN_REPO / MICRODUCK_XML, vin=7.4, vin_drop_gain=0.1, kp_fw=200,
         action_scale=1.0, prepare_s=1.0, recovery_s=5.0, hold_s=5.0, push_speed=0.0,
@@ -30,7 +31,7 @@ def evaluate(policy: Path) -> dict:
         for seed in SEEDS
     }
     degrees = {}
-    for angle in ANGLES:
+    for angle in angles:
         groups = {}
         for seed, poses in starts.items():
             cases = []
@@ -42,8 +43,11 @@ def evaluate(policy: Path) -> dict:
         degrees[str(angle)] = groups
         counts = ", ".join(f"seed {seed} {group['passed']}/{CASES}" for seed, group in groups.items())
         print(f"{angle:g}°  {counts}", flush=True)
-    return {"model": str(policy.resolve()), "protocol": "training", "replay_observation": "projected_gravity",
-            "replay_reset": "independent_bam", "seeds": list(SEEDS), "cases_per_seed": CASES, "degrees": degrees}
+    report = {"model": str(policy.resolve()), "protocol": "training", "replay_observation": "projected_gravity",
+              "replay_reset": "independent_bam", "seeds": list(SEEDS), "cases_per_seed": CASES, "degrees": degrees}
+    if include_ground:
+        report["ground"] = {name: run_case(replay, quat, protocol="training") for name, quat in GROUND_STARTS.items()}
+    return report
 
 
 def lost_retention_cases(baseline: dict, current: dict) -> list[dict]:
@@ -78,15 +82,38 @@ def protected_start_score(reference: dict, current: dict) -> dict:
     return {"total": total, "passed": total - len(lost), "lost": lost}
 
 
+def score_trend_snapshot(policy: Path, reference: dict, destination: Path) -> dict:
+    """Use the exact old cases, 22-degree target and four ground starts for this individual export."""
+    report = evaluate(policy, angles=(*PROTECTED_ANGLES, 22.0), include_ground=True)
+    group = [case for seed in SEEDS for case in report["degrees"]["22.0"][str(seed)]["cases"]]
+    wins = [case for case in group if case["pass"]]
+    score = {"protected": protected_start_score(reference, report),
+             "rear22": {"passed": len(wins), "total": len(group),
+                        "by_3s": sum(case["first_recovery_s"] <= 3.0 for case in wins)},
+             "ground": {name: case["pass"] for name, case in report["ground"].items()},
+             "policy_sha256": hashlib.sha256(policy.read_bytes()).hexdigest(), "file": destination.name}
+    report["score"] = score
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp = destination.with_suffix(".tmp")
+    tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    tmp.replace(destination)
+    return score
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", type=Path, required=True)
     parser.add_argument("--json", type=Path, required=True)
-    parser.add_argument("--baseline", type=Path, help="Compare previously passed cases at 21–21.75 degrees")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--baseline", type=Path, help="Compare previously passed cases at 21–21.75 degrees")
+    mode.add_argument("--trend-reference", type=Path, help="Score one export against the original cohort, 22° and four ground starts")
     args = parser.parse_args()
-    inputs = [args.policy] + ([args.baseline] if args.baseline else [])
+    inputs = [p for p in (args.policy, args.baseline, args.trend_reference) if p is not None]
     if any(source.resolve() == args.json.resolve() for source in inputs):
         parser.error("Choose an output path separate from the policy and baseline")
+    if args.trend_reference:
+        print(score_trend_snapshot(args.policy, json.loads(args.trend_reference.read_text()), args.json))
+        return 0
     baseline = json.loads(args.baseline.read_text()) if args.baseline else None
     report = evaluate(args.policy)
     lost = []
