@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Evaluate true face-down, face-up, and side-ground recovery for a policy.
 
-Each case starts on the floor with zero velocity and HOME joints. Recovery must
-be confirmed for 0.4 s within the first 5 s, followed by 5 uninterrupted seconds
-of strict standing. There is no standing-start push in this suite.
+The standard starts release HOME joints from 8 cm with zero initial velocity.
+With --settled, HOME targets hold for 2 s before timing starts on the ground.
+Recovery requires 0.4 s of strict standing by 5 s and a subsequent 5 s hold.
 """
 from __future__ import annotations
 
@@ -12,9 +12,10 @@ import json
 import math
 from pathlib import Path
 
+import mujoco
 import numpy as np
 
-from validate_standup_replay import CONTROL_DT, MICRODUCK_XML, StandupReplay
+from validate_standup_replay import CONTROL_DT, DECIMATION, MICRODUCK_XML, StandupReplay, _contacts_floor, _tilt_deg
 
 
 CASES = {
@@ -25,6 +26,30 @@ CASES = {
 }
 
 
+def settle_on_floor(replay: StandupReplay) -> dict:
+    """Hold HOME under normal gravity for 2 s; verify a quiet, grounded start before policy takeover."""
+    replay.policy.set_position_targets(replay.policy.default_pose)
+    total_steps = round(2.0 / CONTROL_DT)
+    quiet_steps = round(0.2 / CONTROL_DT)
+    lin_speeds, ang_speeds = [], []
+    for step in range(total_steps):
+        for _ in range(DECIMATION):
+            replay.bam_ctrl.update()
+            mujoco.mj_step(replay.model, replay.data)
+        if step >= total_steps - quiet_steps:
+            root = replay.data.qvel[replay.trunk_qvel_adr:replay.trunk_qvel_adr + 6]
+            lin_speeds.append(float(np.linalg.norm(root[:3])))
+            ang_speeds.append(float(np.linalg.norm(root[3:])))
+            if not _contacts_floor(replay.data, replay.floor_geom_id, replay.head_geom_ids):
+                raise ValueError("Head/neck floor contact was not continuous before takeover")
+    tilt = _tilt_deg(replay.data, replay.trunk_body_id)
+    if max(lin_speeds) > 0.01 or max(ang_speeds) > 0.05 or tilt < 60.0:
+        raise ValueError(f"Invalid settled ground start: tilt={tilt}, speeds={max(lin_speeds)}, {max(ang_speeds)}")
+    return {"settle_s": 2.0, "quiet_window_s": 0.2, "tilt_deg": tilt, "head_contact": True,
+            "max_linear_speed_mps": max(lin_speeds), "max_angular_speed_radps": max(ang_speeds),
+            "qpos": replay.data.qpos.tolist(), "qvel": replay.data.qvel.tolist()}
+
+
 def run_case(
     replay: StandupReplay,
     quat: tuple[float, float, float, float],
@@ -32,6 +57,7 @@ def run_case(
     *,
     initial_height: float = 0.08,
     protocol: str = "legacy",
+    settled: bool = False,
 ) -> dict:
     if protocol not in {"legacy", "training"}:
         raise ValueError(f"unknown protocol: {protocol}")
@@ -45,8 +71,8 @@ def run_case(
             replay.data.qpos[qpos_idx] = joint_angles[index]
     replay.data.qvel[:] = 0.0
     replay.bam_ctrl.reset(replay.data.qpos)
-    import mujoco
     mujoco.mj_forward(replay.model, replay.data)
+    takeover = settle_on_floor(replay) if settled else None
 
     steps_5s = round(5.0 / CONTROL_DT)
     samples = []
@@ -76,6 +102,7 @@ def run_case(
             hold = samples[terminal - steps_5s + 1:]
     final = samples[-1]
     return {
+        **({"takeover": takeover} if settled else {}),
         "initial_height_m": initial_height,
         "protocol": protocol,
         "success_s": success_s,
@@ -131,6 +158,7 @@ def main() -> int:
     parser.add_argument("--protocol", choices=("legacy", "training"), default="legacy")
     parser.add_argument("--projected-gravity", action="store_true",
                         help="Use the posture-derived gravity input used by training and the viewer.")
+    parser.add_argument("--settled", action="store_true", help="Hold HOME for 2 s and verify floor contact before starting the policy clock")
     args = parser.parse_args()
     if args.random_cases < 0:
         raise SystemExit("random-cases must be >= 0")
@@ -164,7 +192,7 @@ def main() -> int:
 
     results = {}
     for name, (quat, joint_angles) in cases:
-        result = run_case(replay, quat, joint_angles=joint_angles, protocol=args.protocol)
+        result = run_case(replay, quat, joint_angles=joint_angles, protocol=args.protocol, settled=args.settled)
         results[name] = result
         recovery_s = result["first_recovery_s"]
         recovery_label = "unconfirmed" if recovery_s is None else f"{recovery_s:.2f}s"
@@ -177,6 +205,7 @@ def main() -> int:
         )
     payload = {
         "policy": str(args.policy),
+        "ground_start": "settled" if args.settled else "release",
         "protocol": args.protocol,
         "replay_observation": "projected_gravity" if replay.policy.use_projected_gravity else "raw_accelerometer",
         "seed": args.seed,

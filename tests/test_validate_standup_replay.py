@@ -67,6 +67,29 @@ def test_contact_and_tilt_helpers_use_scene_geometry():
     assert np.isfinite(mod._tilt_deg(data, trunk))
 
 
+@pytest.mark.parametrize(("settled", "takeover_time"), [(False, 0.0), (True, 2.0)])
+def test_faceup_takeover_clock_and_floor_contact(monkeypatch, settled, takeover_time):
+    mod = _module()
+    from validate_ground_recovery_replay import CASES, run_case
+    monkeypatch.setattr("infer_policy.ort.InferenceSession", MagicMock())
+    replay = mod.StandupReplay(Path("stand.onnx"), REPO / mod.MICRODUCK_XML,
+                               7.4, 0.1, 200, 1.0, 1.0, 5.0, 5.0, 0.0, use_projected_gravity=True)
+    first_observation = []
+
+    def action():
+        if not first_observation:
+            first_observation.append((replay.data.time, replay._snapshot()["head_contact"]))
+        return np.zeros(14)
+
+    monkeypatch.setattr(replay.policy, "infer", action)
+    result = run_case(replay, CASES["face_up"], protocol="training", settled=settled)
+    assert first_observation[0][0] == pytest.approx(takeover_time)
+    assert first_observation[0][1] is settled
+    assert ("takeover" in result) == settled
+    if settled:
+        assert result["takeover"]["tilt_deg"] == pytest.approx(90.0, abs=1.0)
+
+
 def test_bam_replay_reset_restores_first_solve_after_other_case(monkeypatch):
     mod = _module()
     monkeypatch.setattr("infer_policy.ort.InferenceSession", MagicMock())
