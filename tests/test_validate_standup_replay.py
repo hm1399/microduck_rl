@@ -67,6 +67,26 @@ def test_contact_and_tilt_helpers_use_scene_geometry():
     assert np.isfinite(mod._tilt_deg(data, trunk))
 
 
+def test_bam_replay_reset_restores_first_solve_after_other_case(monkeypatch):
+    mod = _module()
+    monkeypatch.setattr("infer_policy.ort.InferenceSession", MagicMock())
+    replay = mod.StandupReplay(Path("stand.onnx"), REPO / mod.MICRODUCK_XML,
+                               7.4, 0.1, 200.0, 1.0, 1.0, 5.0, 5.0, 0.0)
+    dofs = replay.bam_ctrl.dof_indexes
+    friction = replay.model.dof_frictionloss[dofs].copy()
+    damping = replay.model.dof_damping[dofs].copy()
+    replay.reset()
+    initial_constraint = replay.data.qfrc_constraint.copy()
+    replay.model.dof_frictionloss[dofs] = 0.3
+    replay.model.dof_damping[dofs] = 0.005
+    replay.bam_ctrl.last_ts = 12.0
+    replay.reset()
+    np.testing.assert_array_equal(replay.model.dof_frictionloss[dofs], friction)
+    np.testing.assert_array_equal(replay.model.dof_damping[dofs], damping)
+    assert replay.bam_ctrl.last_ts == replay.data.time == 0.0
+    np.testing.assert_array_equal(replay.data.qfrc_constraint, initial_constraint)
+
+
 @pytest.mark.parametrize(("options", "gravity_after_acceleration"), [
     ({}, [-1.0, 0.0, 0.0]),
     ({"use_projected_gravity": True}, [0.0, 0.0, -1.0]),

@@ -42,10 +42,12 @@ def evaluate(policy: Path) -> dict:
         counts = ", ".join(f"seed {seed} {group['passed']}/{CASES}" for seed, group in groups.items())
         print(f"{angle:g}°  {counts}", flush=True)
     return {"model": str(policy.resolve()), "protocol": "training", "replay_observation": "projected_gravity",
-            "seeds": list(SEEDS), "cases_per_seed": CASES, "degrees": degrees}
+            "replay_reset": "independent_bam", "seeds": list(SEEDS), "cases_per_seed": CASES, "degrees": degrees}
 
 
 def lost_retention_cases(baseline: dict, current: dict) -> list[dict]:
+    if baseline.get("replay_reset") != current.get("replay_reset"):
+        raise ValueError("Replay resets differ. Re-evaluate both exports with the same replay code.")
     for field in ("protocol", "replay_observation", "seeds", "cases_per_seed"):
         if baseline[field] != current[field]:
             raise ValueError(f"Baseline and current replay differ on {field}")

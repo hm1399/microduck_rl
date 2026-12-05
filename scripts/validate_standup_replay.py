@@ -159,6 +159,9 @@ class StandupReplay:
         self.model, self.data, self.bam_ctrl, _ = load_mujoco_with_bam(
             str(scene_path), bam_model, 0.005, vin_drop_gain, 6.0
         )
+        dofs = self.bam_ctrl.dof_indexes
+        self.initial_bam_friction = self.model.dof_frictionloss[dofs].copy()
+        self.initial_bam_damping = self.model.dof_damping[dofs].copy()
         self.policy = PolicyInference(
             self.model,
             self.data,
@@ -212,6 +215,12 @@ class StandupReplay:
 
     def reset(self) -> None:
         mujoco.mj_resetData(self.model, self.data)
+        # BAM writes these model fields after every physics step. mj_resetData
+        # only clears MjData. Restore them before the first contact solve.
+        dofs = self.bam_ctrl.dof_indexes
+        self.model.dof_frictionloss[dofs] = self.initial_bam_friction
+        self.model.dof_damping[dofs] = self.initial_bam_damping
+        self.bam_ctrl.last_ts = self.data.time
         self.data.qpos[self.trunk_qpos_adr : self.trunk_qpos_adr + 3] = (0.0, 0.0, 0.125)
         self.data.qpos[self.trunk_qpos_adr + 3 : self.trunk_qpos_adr + 7] = (1.0, 0.0, 0.0, 0.0)
         for i, qpos_idx in enumerate(self.policy.joint_qpos_indices):

@@ -137,6 +137,9 @@ def test_fine_retention_checks_case_identity_even_when_totals_match():
     old[0]["pass"], old[1]["pass"] = False, True
     assert not frontier_passes(base, candidate)
     assert regression_reasons(base, candidate) == ["21–21.75deg: 1 previously successful starting poses lost"]
+    candidate["retention"]["replay_reset"] = "independent_bam"
+    with pytest.raises(ValueError, match="Replay resets differ"):
+        regression_reasons(base, candidate)
 
 
 @pytest.mark.parametrize("violation", ["yaw", "linear_speed", "angular_speed"])
