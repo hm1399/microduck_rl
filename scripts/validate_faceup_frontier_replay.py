@@ -13,6 +13,7 @@ from validate_standup_replay import MICRODUCK_XML, StandupReplay
 
 TRAIN_REPO = Path(__file__).resolve().parents[1]
 ANGLES = (21.0, 21.25, 21.5, 21.75, 22.0, 22.25, 22.5)
+PROTECTED_ANGLES = ANGLES[:4]
 SEEDS = (71, 72)
 CASES = 8
 
@@ -52,16 +53,29 @@ def lost_retention_cases(baseline: dict, current: dict) -> list[dict]:
         if baseline[field] != current[field]:
             raise ValueError(f"Baseline and current replay differ on {field}")
     lost = []
-    for angle in (21.0, 21.25, 21.5, 21.75):
+    for angle in PROTECTED_ANGLES:
         for seed in SEEDS:
             original = baseline["degrees"][str(angle)][str(seed)]["cases"]
             candidate = current["degrees"][str(angle)][str(seed)]["cases"]
             for old, new in zip(original, candidate, strict=True):
-                if any(old[key] != new[key] for key in ("index", "yaw_rad", "floor_height_m", "initial_height_m")):
+                coordinates = ("yaw_rad", "floor_height_m", "initial_height_m")
+                if old["index"] != new["index"] or any(
+                    not math.isclose(old[key], new[key], abs_tol=1e-12, rel_tol=0) for key in coordinates
+                ):
                     raise ValueError(f"Unpaired starting poses at {angle}°, seed {seed}")
                 if old["pass"] and not new["pass"]:
                     lost.append({"angle_deg": angle, "seed": seed, "index": old["index"]})
     return lost
+
+
+def protected_start_score(reference: dict, current: dict) -> dict:
+    """Score the frozen historical cohort, including cases missed by a new host at update zero."""
+    total = sum(case["pass"] for angle in PROTECTED_ANGLES
+                for group in reference["degrees"][str(angle)].values() for case in group["cases"])
+    if total != reference["protected_count"]:
+        raise ValueError("Protected case count differs from the reference roster")
+    lost = lost_retention_cases(reference, current)
+    return {"total": total, "passed": total - len(lost), "lost": lost}
 
 
 def main() -> int:

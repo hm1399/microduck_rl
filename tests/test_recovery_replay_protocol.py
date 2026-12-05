@@ -142,6 +142,50 @@ def test_fine_retention_checks_case_identity_even_when_totals_match():
         regression_reasons(base, candidate)
 
 
+def test_fixed_retention_uses_the_same_63_starts_even_when_host_baseline_differs():
+    from copy import deepcopy
+    from validate_faceup_frontier_replay import PROTECTED_ANGLES, SEEDS, protected_start_score
+
+    degrees = {str(a): {str(s): {"cases": [
+        {"index": i, "yaw_rad": 0.1*i, "floor_height_m": 0.08, "initial_height_m": 0.11,
+         "pass": (a, s, i) != (21.75, 71, 4)} for i in range(8)]} for s in SEEDS} for a in PROTECTED_ANGLES}
+    original = {"degrees": degrees, "protected_count": 63, "seeds": list(SEEDS),
+                "protocol": "training", "replay_observation": "projected_gravity",
+                "replay_reset": "independent_bam", "cases_per_seed": 8}
+    cloud = deepcopy(original)
+    group = cloud["degrees"]["21.75"]["71"]["cases"]
+    group[4]["pass"], group[5]["pass"] = True, False
+    group[5]["initial_height_m"] += 1e-15
+    assert protected_start_score(original, cloud) == {
+        "total": 63, "passed": 62, "lost": [{"angle_deg": 21.75, "seed": 71, "index": 5}]}
+    group[5]["initial_height_m"] += 1e-5
+    with pytest.raises(ValueError, match="Unpaired"):
+        protected_start_score(original, cloud)
+
+
+@pytest.mark.parametrize("std_type", ["scalar", "log"])
+def test_initial_exploration_scales_sample_deviations_and_preserves_deterministic_actions(std_type):
+    from types import SimpleNamespace
+    import torch
+    from rsl_rl.modules.distribution import GaussianDistribution
+    from diagnose_recovery_training import scale_initial_action_std
+
+    dist = GaussianDistribution(14, init_std=0.2, std_type=std_type)
+    mean = torch.linspace(-0.5, 0.5, 14).unsqueeze(0)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        dist.update(mean)
+        deviation = dist.sample() - mean
+        param = next(dist.parameters())
+        record = scale_initial_action_std(SimpleNamespace(distribution=dist), 0.1)
+        torch.manual_seed(42)
+        dist.update(mean)
+        torch.testing.assert_close(dist.sample() - mean, deviation * 0.1)
+    torch.testing.assert_close(dist.deterministic_output(mean), mean)
+    assert next(dist.parameters()) is param and param.requires_grad
+    assert record["mean_after"] == pytest.approx(0.02)
+
+
 @pytest.mark.parametrize("violation", ["yaw", "linear_speed", "angular_speed"])
 def test_strict_snapshot_catches_conditions_legacy_missed(monkeypatch, violation):
     import mujoco

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Bounded warm-start experiment with pre-update export and replay regression gates.
 
-Uses the registered PPO runner unchanged; its save hook exports/evaluates update
-1, 5, 10, ... and stops on regression. No cloud submissions or model uploads.
+The save hook exports and evaluates every update when checking retention, and
+stops on regression. Otherwise it evaluates update 1, every fifth and the last.
 CPU is supported for diagnosis; CPU throughput is not a GPU benchmark.
 """
 from __future__ import annotations
@@ -115,6 +115,29 @@ def actor_difference(reference: dict, current: dict) -> dict:
     }
 
 
+@torch.no_grad()
+def scale_initial_action_std(actor, scale: float) -> dict:
+    """Scale the loaded independent Gaussian once, keeping the PPO parameter trainable."""
+    from rsl_rl.modules.distribution import GaussianDistribution
+
+    distribution = actor.distribution
+    if not isinstance(distribution, GaussianDistribution):
+        raise ValueError("Initial exploration scaling requires a state-independent Gaussian")
+    if distribution.std_type == "scalar":
+        before = distribution.std_param.clone()
+        distribution.std_param.mul_(scale)
+        after = distribution.std_param
+    else:
+        before = distribution.log_std_param.exp()
+        distribution.log_std_param.add_(float(np.log(scale)))
+        after = distribution.log_std_param.exp()
+    if not torch.isfinite(after).all() or not (after > 0).all():
+        raise ValueError("Invalid per-action standard deviation after warm start")
+    torch.testing.assert_close(after, before * scale)
+    return {"scale": scale, "before": before.tolist(), "after": after.tolist(),
+            "mean_before": before.mean().item(), "mean_after": after.mean().item()}
+
+
 class RegressionDetected(RuntimeError):
     pass
 
@@ -133,6 +156,10 @@ def main() -> int:
     parser.add_argument("--steps-per-env", type=int, help="Control steps collected per environment per PPO update")
     parser.add_argument("--check-retention", action="store_true",
                         help="Check old paired starts and the 22-degree target after every update")
+    parser.add_argument("--retention-reference", type=Path,
+                        help="Use the exact protected starts from a previously verified original-policy replay")
+    parser.add_argument("--initial-std-scale", type=float, default=1.0,
+                        help="Multiply the checkpoint's action standard deviations once before the first rollout")
     parser.add_argument("--frontier-arm", choices=("control", "candidate"),
                         help="Original v6 comparison with projected gravity and fixed 21°/22.5° acceptance.")
     parser.add_argument("--seed", type=int, default=42)
@@ -151,6 +178,10 @@ def main() -> int:
         parser.error("the v6 frontier requires a FaceUpStand v6.10/v6.11 task and 12 cases per direction/band")
     if args.check_retention and not args.frontier_arm:
         parser.error("--check-retention needs the frontier replay with projected gravity")
+    if args.retention_reference and not args.check_retention:
+        parser.error("--retention-reference requires --check-retention")
+    if not (0 < args.initial_std_scale <= 1):
+        parser.error("--initial-std-scale must be in (0, 1]")
     if args.steps_per_env is not None and args.steps_per_env < 1:
         parser.error("--steps-per-env must be positive")
     checkpoint = args.checkpoint.resolve()
@@ -206,6 +237,15 @@ def main() -> int:
     if args.frontier_arm:
         manifest.update(frontier_arm=args.frontier_arm, reset_parameters=cfg.events["set_ground_state"].params,
                         replay_observation="projected_gravity")
+    fixed_reference = None
+    if args.retention_reference:
+        raw = args.retention_reference.read_bytes()
+        fixed_reference = json.loads(raw)
+        if fixed_reference["source_checkpoint_sha256"] != manifest["checkpoint_sha256"]:
+            raise ValueError("Protected starts are for a different source checkpoint")
+        from validate_faceup_frontier_replay import protected_start_score
+        protected_start_score(fixed_reference, fixed_reference)
+        manifest["retention_reference_sha256"] = hashlib.sha256(raw).hexdigest()
 
     def write_report():
         report_path.write_text(json.dumps(manifest, indent=2, default=str) + "\n")
@@ -236,6 +276,9 @@ def main() -> int:
         manifest["load_difference"] = actor_difference(source, loaded)
         if any(manifest["load_difference"].values()):
             raise RuntimeError("Actor changed during load, before any training")
+        if args.initial_std_scale != 1.0:
+            manifest["initial_exploration"] = scale_initial_action_std(actor, args.initial_std_scale)
+            manifest["note"] = "before_update contains the original deterministic actor with the recorded initial exploration scale"
         reference = {k: v.detach().clone() for k, v in loaded.items()}
         before = export_runner_policy(runner, out / "before_update.onnx", str(checkpoint))
         # The velocity runner's extra automatic export expects an initialized
@@ -260,6 +303,10 @@ def main() -> int:
             raise RuntimeError("Normalized Torch/ONNX outputs differ")
         baseline = evaluate(before, out, args.cases_per_band, 66, bool(args.frontier_arm),
                             retention=args.check_retention)
+        gate_baseline = baseline
+        if fixed_reference is not None:
+            baseline["protected_starts"] = protected_start_score(fixed_reference, baseline["retention"])
+            gate_baseline = {**baseline, "retention": fixed_reference}
         manifest["baseline"] = baseline
         write_report()
         saved_updates = set()
@@ -274,7 +321,9 @@ def main() -> int:
             policy = export_runner_policy(self, out / f"after_{updates:04d}.onnx", str(path))
             result = evaluate(policy, out, args.cases_per_band, 66, bool(args.frontier_arm),
                               retention=args.check_retention)
-            reasons = regression_reasons(baseline, result)
+            if fixed_reference is not None:
+                result["protected_starts"] = protected_start_score(fixed_reference, result["retention"])
+            reasons = regression_reasons(gate_baseline, result)
             with torch.inference_mode():
                 probe_actions = actor(probe).cpu().numpy()
             manifest["evaluations"].append({
@@ -283,7 +332,7 @@ def main() -> int:
                 "probe_action_rms": float(np.sqrt(np.mean(probe_actions ** 2))),
                 "probe_action_delta_rms": float(np.sqrt(np.mean((probe_actions - expected) ** 2))),
                 "regression_reasons": reasons,
-                "accepted": (frontier_passes(baseline, result) if args.frontier_arm
+                "accepted": (frontier_passes(gate_baseline, result) if args.frontier_arm
                              else result["stand"]["pass"] and result["angles"]["pass"]),
             })
             write_report()
