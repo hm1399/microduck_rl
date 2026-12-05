@@ -3,7 +3,9 @@
 from copy import deepcopy
 
 from mjlab.envs import ManagerBasedRlEnvCfg
+from mjlab.managers.reward_manager import RewardTermCfg
 
+from mjlab_microduck.tasks import mdp
 from mjlab_microduck.tasks.microduck_standup_env_cfg import (
     V66_GROUND_STATE_STAGES,
     MicroduckV67StandUpRlCfg,
@@ -79,3 +81,32 @@ def apply_faceup_frontier_resets(cfg: ManagerBasedRlEnvCfg) -> None:
     )
     cfg.events["set_ground_state"].params["prone_orientation_bands"] = bands
     cfg.curriculum["ground_state_mix"].params["param_stages"][0]["params"]["prone_orientation_bands"] = deepcopy(bands)
+
+
+def make_microduck_v611_roll_env_cfg(play: bool = False, rough: bool = False) -> ManagerBasedRlEnvCfg:
+    """Score confirmed recovery around 3 s and the episode's longest valid stand."""
+    cfg = make_microduck_v610_roll_env_cfg(play=play, rough=rough)
+    apply_faceup_frontier_resets(cfg)
+    cfg.rewards["height_progress"].params["quadratic_height"] = True
+    cfg.rewards["v63_signed_pose"].params["quadratic_positive"] = True
+
+    params = cfg.rewards.pop("v63_recovery").params
+    params["timing_target_s"] = 3.0
+    for name, func in (
+        ("recovery_time", mdp.recovery_time_score),
+        ("standing_duration", mdp.standing_duration_score),
+        ("recovery_timeout_cost", mdp.recovery_timeout_score),
+    ):
+        cfg.rewards[name] = RewardTermCfg(func=func, weight=1.0, params=deepcopy(params))
+    # Terminations run first. Every consumer of the once-per-step state machine
+    # must use the same timing rule, including when evaluating in play mode.
+    for name in ("v63_recovery_timeout", "v63_hold_complete", "v63_session_timeout"):
+        cfg.terminations[name].params = deepcopy(params)
+    return cfg
+
+
+MicroduckV611RollRlCfg = deepcopy(MicroduckV610RollRlCfg)
+MicroduckV611RollRlCfg.experiment_name = "v6.11-FaceUpStand"
+MicroduckV611RollRlCfg.run_name = "v6.11-FaceUpStand"
+MicroduckV611RollRlCfg.algorithm.learning_rate = 1e-5
+MicroduckV611RollRlCfg.algorithm.schedule = "fixed"

@@ -239,3 +239,104 @@ def test_v631_potential_wrappers_cancel_reward_manager_dt():
     env.scene.asset.data.root_link_pos_w[0, 2] = 0.115
     height = mdp.v63_height_progress_reward(env)[0].item() * env.step_dt
     assert math.isclose(height, 0.075, rel_tol=1e-5)
+
+
+TIMED_PARAMS = {**PARAMS, "timing_target_s": 3.0}
+
+
+def _timed_step(env):
+    env.common_step_counter += 1
+    env.episode_length_buf += 1
+    # Exercise the manager's real order: termination checks precede the rewards.
+    mdp.v63_recovery_timeout(env, **TIMED_PARAMS)
+    return torch.stack([
+        func(env, **TIMED_PARAMS) * env.step_dt for func in (
+            mdp.recovery_time_score, mdp.standing_duration_score, mdp.recovery_timeout_score
+        )
+    ])
+
+
+def test_v611_timing_through_three_seconds_and_confirmation_on_deadline():
+    confirm_at = (0.4, 1.0, 2.0, 2.98, 3.0, 3.02, 3.5, 4.0, 4.5, 5.0)
+    env = _Env(n=len(confirm_at) + 1)
+    for i in range(env.num_envs):
+        _set_valid(env, i, False)
+    total = torch.zeros(3, env.num_envs)
+    for step in range(1, 251):
+        for i, t in enumerate(confirm_at):
+            if step == round((t - 0.4) / env.step_dt) + 1:
+                _set_valid(env, i, True)
+        increments = _timed_step(env)
+        total += increments
+        if step >= 150:
+            owed = -2 * (step * env.step_dt - 3.0) ** 2
+            assert math.isclose(total[0, -1].item(), owed, abs_tol=2e-5)
+        if step == 150:
+            assert increments[0, -1] == 0
+        if step == 151:
+            assert increments[0, -1] < 0
+    expected = [(3-t)**2 if t <= 3.0 else -2*(t-3)**2 for t in confirm_at]
+    torch.testing.assert_close(total[0, :-1], torch.tensor(expected), atol=2e-5, rtol=1e-5)
+    assert not env._v63_recovery_timed_out[:-1].any()
+    assert torch.all(total[2, :-1] == 0)
+    assert env._v63_recovery_timed_out[-1] and total[2, -1] < 0
+    assert torch.all(total[0, 1:-1] < total[0, :-2])
+
+
+def test_v611_hold_curve_no_repeat_credit_and_independent_reset():
+    for dt in (0.02, 0.04):
+        env = _Env(n=2, step_dt=dt)
+        for i in (0, 1):
+            _set_valid(env, i)
+        total = torch.zeros(2)
+        for _ in range(round(0.4 / dt)):
+            total += _timed_step(env)[1]
+        assert torch.all(total == 0)
+        for second in range(1, 6):
+            for step in range(1, round(1/dt) + 1):
+                # The second duck breaks its first, one-second stand.
+                _set_valid(env, 1, not (second == 2 and step == 1))
+                inc = _timed_step(env)[1]
+                total += inc
+                if second == 2:
+                    assert inc[1] == 0
+            assert math.isclose(total[0].item(), 8 * (second/5)**2, abs_tol=2e-5)
+        assert env._v63_hold_completed[0] and not env._v63_hold_completed[1]
+        assert math.isclose(total[1].item(), 8 * ((4-dt)/5)**2, abs_tol=2e-5)
+        other_best = env._v611_best_hold_steps[1].item()
+        mdp._reset_v62_recovery_state(env, torch.tensor([0]), torch.tensor([True]))
+        assert env._v611_best_hold_steps.tolist() == [0, other_best]
+        # Waiting for a scheduled push is outside the recovery and hold clocks.
+        for _ in range(round(3.2 / dt)):
+            assert torch.all(_timed_step(env)[:, 0] == 0)
+
+
+def test_v611_config_and_auxiliary_positive_curves():
+    from mjlab.tasks.registry import load_env_cfg
+    from mjlab_microduck.tasks.microduck_roll_env_cfg import make_microduck_v611_roll_env_cfg
+
+    for cfg in (load_env_cfg("v6.11-FaceUpStand"), make_microduck_v611_roll_env_cfg(play=True)):
+        timing = cfg.rewards["recovery_time"].params
+        assert timing["timing_target_s"] == 3 and timing["hold_s"] == 5
+        assert "v63_recovery" not in cfg.rewards
+        for name in ("standing_duration", "recovery_timeout_cost"):
+            assert cfg.rewards[name].params == timing
+        for name in ("v63_recovery_timeout", "v63_hold_complete", "v63_session_timeout"):
+            assert cfg.terminations[name].params == timing
+        assert cfg.rewards["height_progress"].params["quadratic_height"]
+        assert cfg.rewards["v63_signed_pose"].params["quadratic_positive"]
+    assert "timing_target_s" not in load_env_cfg("v6.10-FaceUpStand").rewards["v63_recovery"].params
+    env = _Env()
+    _set_valid(env, 0)
+    _set_tilt(env, 0, 11.5)
+    raw = mdp.v63_signed_pose_reward(env)
+    assert 0 < raw.item() < 1
+    torch.testing.assert_close(mdp.v63_signed_pose_reward(env, quadratic_positive=True), raw.square())
+    env.episode_length_buf.fill_(2)
+    h = env.scene.asset.data.root_link_pos_w
+    h[:, 2] = 0.0
+    assert mdp.height_progress(env, quadratic_height=True).item() == 0
+    h[:, 2] = 0.115/2
+    assert math.isclose(mdp.height_progress(env, quadratic_height=True).item(), 0.115/4, abs_tol=1e-6)
+    h[:, 2] = 0.115
+    assert math.isclose(mdp.height_progress(env, quadratic_height=True).item(), 3*0.115/4, abs_tol=1e-6)

@@ -75,6 +75,7 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | `Mjlab-Velocity-{Flat,Rough}-MicroDuck` | flat/rough | **The main task**: walking with velocity commands + head-pose commands |
 | `Mjlab-VelStand-{Flat,Rough}-MicroDuck` | flat/rough | Walking + fall recovery in one policy |
 | `Mjlab-StandUp-{Flat,Rough}-MicroDuck` | flat/rough | Stand up from face-down/face-up/sitting, then hold the stand + body-pose control |
+| `v6.11-FaceUpStand` | flat | Rear-tilt recovery from the original v6 checkpoint. Recovery time scores zero at 3 s, with quadratic early credit and increasing late cost. The longest uninterrupted stand earns up to 8 points over 5 s. |
 | `v6-StandUp` / `v6-StandUp-Rough` | flat/rough | Broad randomized standing/sitting/fallen starts, progressively widened during training |
 | `Mjlab-SitStand-{Flat,Rough}-MicroDuck` | flat/rough | Commanded sit ↔ stand in one policy, gently, head commandable |
 | `Mjlab-GroundPick-{Flat,Rough}-MicroDuck` | flat/rough | Crouch and touch the ground with the mouth tip, return to stand |

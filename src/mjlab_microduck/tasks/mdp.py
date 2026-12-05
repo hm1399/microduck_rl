@@ -634,6 +634,7 @@ def height_progress(
     env: ManagerBasedRlEnv,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
     ceiling: float = 0.115,
+    quadratic_height: bool = False,
 ) -> torch.Tensor:
     """Potential-based height shaping: Δ min(trunk z, ceiling) per step.
 
@@ -650,6 +651,9 @@ def height_progress(
         asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
     )
     pot = torch.clamp(z, max=ceiling)
+    if quadratic_height:
+        # Same floor/standing endpoints, with more credit near full extension.
+        pot = pot.clamp_min(0.0).square() / ceiling
     if not hasattr(env, "_height_potential_prev"):
         env._height_potential_prev = pot.clone()
     fresh = env.episode_length_buf <= 1
@@ -6210,6 +6214,8 @@ def _reset_v62_recovery_state(
         env._v63_recovery_timed_out[ids] = False
         env._v63_hold_completed[ids] = False
         env._v63_session_timed_out[ids] = False
+    if hasattr(env, "_v611_best_hold_steps"):
+        env._v611_best_hold_steps[ids] = 0
 
 
 def _v62_standing_valid(
@@ -6478,13 +6484,17 @@ def _v63_signed_pose_from_error(
 
 def v63_signed_pose_reward(
     env: ManagerBasedRlEnv,
+    quadratic_positive: bool = False,
     **params,
 ) -> torch.Tensor:
     """Score posture only near standing/holding; floor recovery stays untaxed."""
     _v62_state(env)
     e_pose, tripod, near_stand = _v63_pose_error(env, **params)
     active = near_stand | (env._v62_phase == _V62_HOLD)
-    return _v63_signed_pose_from_error(e_pose, tripod, active)
+    score = _v63_signed_pose_from_error(e_pose, tripod, active)
+    if quadratic_positive:
+        return torch.where(score > 0.0, score.square(), score)
+    return score
 
 
 def _v63_terminal_pose_penalty(e_pose: torch.Tensor, tripod: torch.Tensor) -> torch.Tensor:
@@ -6505,6 +6515,7 @@ def _update_v63_recovery_state(
     tripod_height_min: float = 0.08,
     tripod_tilt_max_deg: float = 60.0,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    timing_target_s: float | None = None,
     **standing_params,
 ) -> None:
     """Advance recovery/hold once per step and generate exact reward increments."""
@@ -6538,14 +6549,25 @@ def _update_v63_recovery_state(
 
     confirm_steps = max(1, round(recovery_confirm_s / float(env.step_dt)))
     just_recovered = recovering & (env._v62_valid_steps >= confirm_steps)
-    if just_recovered.any():
+    if timing_target_s is not None:
+        # Pay early credit once. Charge only this step's increase in lateness,
+        # including the confirming or timeout step, so waiting never escapes it.
+        dt = float(env.step_dt)
+        steps = env._v62_recovery_steps
+        elapsed = steps.float() * dt
+        late = (elapsed - timing_target_s).clamp_min(0.0)
+        previous_late = ((steps - 1).float() * dt - timing_target_s).clamp_min(0.0)
+        early_bonus = (timing_target_s - elapsed).clamp_min(0.0).square()
+        late_cost = 2.0 * (late.square() - previous_late.square())
+        env._v63_recovery_reward_pulse.copy_(just_recovered * early_bonus - recovering * late_cost)
+    elif just_recovered.any():
         elapsed_s = env._v62_recovery_steps.float() * float(env.step_dt)
         remaining = torch.clamp(1.0 - elapsed_s / recovery_deadline_s, 0.0, 1.0)
         env._v63_recovery_reward_pulse[just_recovered] = (
             _V63_RECOVERY_BASE_BONUS + _V63_RECOVERY_EARLY_BONUS * remaining[just_recovered] ** 2
         )
-        env._v62_phase[just_recovered] = _V62_HOLD
-        env._v62_hold_steps[just_recovered] = 0
+    env._v62_phase[just_recovered] = _V62_HOLD
+    env._v62_hold_steps[just_recovered] = 0
 
     e_pose, tripod, _ = _v63_pose_error(
         env,
@@ -6574,9 +6596,19 @@ def _update_v63_recovery_state(
         env._v62_hold_steps + 1,
         torch.where(holding, torch.zeros_like(env._v62_hold_steps), env._v62_hold_steps),
     )
-    # RewardManager multiplies by dt, so this rate pays exactly 8 over 5 seconds.
-    env._v63_hold_reward[holding & valid] = _V63_HOLD_TOTAL_BONUS / hold_s
     hold_steps = max(1, round(hold_s / float(env.step_dt)))
+    if timing_target_s is None:
+        env._v63_hold_reward[holding & valid] = _V63_HOLD_TOTAL_BONUS / hold_s
+    else:
+        # Each episode pays H(best uninterrupted streak) once. A wobble resets
+        # the streak timer, and replaying previously credited seconds pays zero.
+        if not hasattr(env, "_v611_best_hold_steps"):
+            env._v611_best_hold_steps = torch.zeros_like(env._v62_hold_steps)
+        best = env._v611_best_hold_steps
+        new_best = torch.maximum(best, env._v62_hold_steps)
+        delta_square = (new_best - best).float() * (new_best + best).float()
+        env._v63_hold_reward.copy_(delta_square * (_V63_HOLD_TOTAL_BONUS / (hold_steps**2 * env.step_dt)))
+        best.copy_(new_best)
     completed = holding & (env._v62_hold_steps >= hold_steps)
     env._v63_hold_completed[completed] = True
     env._v62_phase[completed] = _V62_COMPLETE
@@ -6602,6 +6634,24 @@ def v63_recovery_reward(env: ManagerBasedRlEnv, **params) -> torch.Tensor:
     _update_v63_recovery_state(env, **params)
     one_shots = env._v63_recovery_reward_pulse + env._v63_terminal_reward_pulse
     return one_shots / float(env.step_dt) + env._v63_hold_reward
+
+
+def recovery_time_score(env: ManagerBasedRlEnv, **params) -> torch.Tensor:
+    """Early confirmation and incremental late cost, in RewardManager rate units."""
+    _update_v63_recovery_state(env, **params)
+    return env._v63_recovery_reward_pulse / env.step_dt
+
+
+def standing_duration_score(env: ManagerBasedRlEnv, **params) -> torch.Tensor:
+    """Increments for continuous, strictly valid standing after confirmation."""
+    _update_v63_recovery_state(env, **params)
+    return env._v63_hold_reward
+
+
+def recovery_timeout_score(env: ManagerBasedRlEnv, **params) -> torch.Tensor:
+    """Existing pose-dependent terminal cost, logged separately from late time."""
+    _update_v63_recovery_state(env, **params)
+    return env._v63_terminal_reward_pulse / env.step_dt
 
 
 def v63_recovery_timeout(env: ManagerBasedRlEnv, **params) -> torch.Tensor:

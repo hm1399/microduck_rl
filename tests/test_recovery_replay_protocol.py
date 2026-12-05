@@ -115,6 +115,30 @@ def test_new_recovery_cannot_hide_a_lost_21_degree_start_or_a_failed_holdout_see
     assert regression_reasons(base, result) == ["21deg/seed67: fewer recovery successes"]
 
 
+def test_fine_retention_checks_case_identity_even_when_totals_match():
+    from copy import deepcopy
+    from diagnose_recovery_training import frontier_passes, regression_reasons
+    from validate_faceup_frontier_replay import ANGLES, SEEDS
+    cases = [dict(index=i, yaw_rad=0.1*i, floor_height_m=0.08,
+                  initial_height_m=0.11, **{"pass": i == 0}) for i in range(2)]
+    ladder = {"degrees": {str(a): {str(s): {"passed": 1, "cases": deepcopy(cases)} for s in SEEDS}
+                          for a in ANGLES}, "protocol": "training", "replay_observation": "projected_gravity",
+              "seeds": list(SEEDS), "cases_per_seed": 2}
+    base = {"stand": {"valid_fraction": 1., "pass": True}, "angles": {"bands": {}, "pass": True,
+            "faceup_boundary": {s: {"passed": v} for s, v in zip(("67", "68", "69", "70"), (4, 4, 0, 0))}},
+            "retention": ladder}
+    candidate = deepcopy(base)
+    assert not frontier_passes(base, candidate)
+    at_22 = candidate["retention"]["degrees"]["22.0"]["71"]
+    at_22["cases"][1]["pass"] = True
+    at_22["passed"] = 2
+    assert frontier_passes(base, candidate)
+    old = candidate["retention"]["degrees"]["21.5"]["71"]["cases"]
+    old[0]["pass"], old[1]["pass"] = False, True
+    assert not frontier_passes(base, candidate)
+    assert regression_reasons(base, candidate) == ["21–21.75deg: 1 previously successful starting poses lost"]
+
+
 @pytest.mark.parametrize("violation", ["yaw", "linear_speed", "angular_speed"])
 def test_strict_snapshot_catches_conditions_legacy_missed(monkeypatch, violation):
     import mujoco

@@ -35,12 +35,23 @@ def regression_reasons(baseline: dict, current: dict) -> list[str]:
         previous = baseline["angles"].get("faceup_boundary", {}).get(seed)
         if previous and current["angles"]["faceup_boundary"][seed]["passed"] < previous["passed"]:
             reasons.append(f"21deg/seed{seed}: fewer recovery successes")
+    if "retention" in baseline:
+        from validate_faceup_frontier_replay import lost_retention_cases
+        lost = lost_retention_cases(baseline["retention"], current["retention"])
+        if lost:
+            reasons.append(f"21–21.75deg: {len(lost)} previously successful starting poses lost")
     return reasons
 
 
 def frontier_passes(baseline: dict, current: dict) -> bool:
     previous = baseline["angles"]["faceup_boundary"]
     boundary = current["angles"]["faceup_boundary"]
+    if "retention" in baseline:
+        def at_22(report):
+            return sum(group["passed"] for group in report["retention"]["degrees"]["22.0"].values())
+        return (current["stand"]["pass"] and current["angles"]["pass"]
+                and all(boundary[s]["passed"] == 4 for s in ("67", "68"))
+                and not regression_reasons(baseline, current) and at_22(current) > at_22(baseline))
     return (current["stand"]["pass"] and current["angles"]["pass"]
             and all(boundary[s]["passed"] == 4 for s in ("67", "68"))
             and all(boundary[s]["passed"] >= 6 and boundary[s]["passed"] > previous[s]["passed"]
@@ -66,7 +77,8 @@ def reset_counts(quat: torch.Tensor) -> dict:
     return {**counts, "other": len(quat) - sum(counts.values()), "total": len(quat)}
 
 
-def evaluate(policy: Path, out: Path, cases: int, seed: int, frontier: bool = False) -> dict:
+def evaluate(policy: Path, out: Path, cases: int, seed: int, frontier: bool = False,
+             *, retention: bool = False) -> dict:
     scripts = Path(__file__).resolve().parent
     results = {}
     for name, script, extra in [
@@ -86,6 +98,12 @@ def evaluate(policy: Path, out: Path, cases: int, seed: int, frontier: bool = Fa
         if proc.returncode not in (0, 1) or not target.exists():
             raise RuntimeError(f"{script} failed; see {policy.stem}_{name}.log")
         results[name] = json.loads(target.read_text())
+    if retention:
+        from validate_faceup_frontier_replay import evaluate as evaluate_retention
+        results["retention"] = evaluate_retention(policy)
+        (out / f"{policy.stem}_retention.json").write_text(
+            json.dumps(results["retention"], indent=2, allow_nan=False) + "\n"
+        )
     return results
 
 
@@ -111,17 +129,30 @@ def main() -> int:
     parser.add_argument("--iterations", type=int, default=5)
     parser.add_argument("--learning-rate", type=float, default=None,
                         help="Single-factor intervention: fixed learning rate; omit for original adaptive recipe")
-    parser.add_argument("--cases-per-band", type=int, default=4)
+    parser.add_argument("--cases-per-band", type=int)
+    parser.add_argument("--steps-per-env", type=int, help="Control steps collected per environment per PPO update")
+    parser.add_argument("--check-retention", action="store_true",
+                        help="Check old paired starts and the 22-degree target after every update")
     parser.add_argument("--frontier-arm", choices=("control", "candidate"),
                         help="Original v6 comparison with projected gravity and fixed 21°/22.5° acceptance.")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    if args.task == "v6.11-FaceUpStand":
+        if args.frontier_arm == "control":
+            parser.error("the v6.11 reward task uses the mixed starting poses")
+        args.frontier_arm = "candidate"
+    if args.cases_per_band is None:
+        args.cases_per_band = 12 if args.frontier_arm else 4
     if not (1 <= args.iterations <= 50 and args.num_envs > 0 and args.cases_per_band > 0):
         parser.error("require 1..50 iterations and positive environment/case counts")
     if args.learning_rate is not None and not (0 < args.learning_rate <= 1e-3):
         parser.error("learning rate must be in (0, 1e-3]")
-    if args.frontier_arm and (args.task != "v6.10-FaceUpStand" or args.cases_per_band != 12):
-        parser.error("the v6 frontier requires v6.10-FaceUpStand and 12 cases per direction/band")
+    if args.frontier_arm and (args.task not in ("v6.10-FaceUpStand", "v6.11-FaceUpStand") or args.cases_per_band != 12):
+        parser.error("the v6 frontier requires a FaceUpStand v6.10/v6.11 task and 12 cases per direction/band")
+    if args.check_retention and not args.frontier_arm:
+        parser.error("--check-retention needs the frontier replay with projected gravity")
+    if args.steps_per_env is not None and args.steps_per_env < 1:
+        parser.error("--steps-per-env must be positive")
     checkpoint = args.checkpoint.resolve()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)  # Never overwrite another experiment.
@@ -136,7 +167,7 @@ def main() -> int:
     torch.set_num_threads(4)
     torch.manual_seed(args.seed)
     cfg = load_env_cfg(args.task)
-    if args.frontier_arm == "candidate":
+    if args.frontier_arm == "candidate" and args.task == "v6.10-FaceUpStand":
         from mjlab_microduck.tasks.microduck_roll_env_cfg import apply_faceup_frontier_resets
         apply_faceup_frontier_resets(cfg)
     cfg.scene.num_envs = args.num_envs
@@ -146,6 +177,8 @@ def main() -> int:
     agent.logger = "tensorboard"
     agent.upload_model = False
     agent.save_interval = 1
+    if args.steps_per_env is not None:
+        agent.num_steps_per_env = args.steps_per_env
     if args.learning_rate is not None:
         agent.algorithm.learning_rate = args.learning_rate
         agent.algorithm.schedule = "fixed"
@@ -156,6 +189,7 @@ def main() -> int:
         "code_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "code_dirty": bool(subprocess.check_output(["git", "diff", "--name-only"], text=True).strip()),
         "seed": args.seed, "num_envs": args.num_envs, "max_updates": args.iterations,
+        "steps_per_env": agent.num_steps_per_env, "check_retention": args.check_retention,
         "learning_rate": agent.algorithm.learning_rate, "schedule": agent.algorithm.schedule,
         "status": "running", "evaluations": [],
         "note": "model_0 is AFTER one update; before_update is the unmodified loaded actor",
@@ -163,7 +197,7 @@ def main() -> int:
     repo = Path(__file__).resolve().parents[1]
     tracked_sources = [Path(__file__).resolve(), *repo.joinpath("scripts").glob("validate_*replay.py"),
                        repo / "src/mjlab_microduck/export.py",
-                       repo / "src/mjlab_microduck/tasks/mdp.py",
+                       repo / "src/mjlab_microduck/tasks/mdp.py", repo / "src/mjlab_microduck/tasks/__init__.py",
                        repo / "src/mjlab_microduck/tasks/microduck_roll_env_cfg.py",
                        repo / "src/mjlab_microduck/tasks/microduck_standup_env_cfg.py"]
     manifest["source_sha256"] = {str(p.relative_to(repo)): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -224,7 +258,8 @@ def main() -> int:
         manifest["probe_action_rms"] = float(np.sqrt(np.mean(expected ** 2)))
         if not np.allclose(expected, actual, atol=1e-5, rtol=1e-5):
             raise RuntimeError("Normalized Torch/ONNX outputs differ")
-        baseline = evaluate(before, out, args.cases_per_band, 66, bool(args.frontier_arm))
+        baseline = evaluate(before, out, args.cases_per_band, 66, bool(args.frontier_arm),
+                            retention=args.check_retention)
         manifest["baseline"] = baseline
         write_report()
         saved_updates = set()
@@ -233,11 +268,12 @@ def main() -> int:
         def save_and_gate(self, path, infos=None):
             original_save(path, infos)
             updates = self.current_learning_iteration + 1
-            if updates in saved_updates or not (updates in (1, args.iterations) or updates % 5 == 0):
+            if updates in saved_updates or not (args.check_retention or updates in (1, args.iterations) or updates % 5 == 0):
                 return
             saved_updates.add(updates)
             policy = export_runner_policy(self, out / f"after_{updates:04d}.onnx", str(path))
-            result = evaluate(policy, out, args.cases_per_band, 66, bool(args.frontier_arm))
+            result = evaluate(policy, out, args.cases_per_band, 66, bool(args.frontier_arm),
+                              retention=args.check_retention)
             reasons = regression_reasons(baseline, result)
             with torch.inference_mode():
                 probe_actions = actor(probe).cpu().numpy()
