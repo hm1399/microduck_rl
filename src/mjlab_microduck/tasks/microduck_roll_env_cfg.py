@@ -1,11 +1,14 @@
 """Microduck v6.8 — face-up to strict standing with standing rehearsal."""
 
 from copy import deepcopy
+from dataclasses import asdict
+import os
 
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 
 from mjlab_microduck.tasks import mdp
+from mjlab_microduck.tasks.ground_imitation import GroundImitationCfg
 from mjlab_microduck.tasks.microduck_standup_env_cfg import (
     V66_GROUND_STATE_STAGES,
     MicroduckV67StandUpRlCfg,
@@ -110,3 +113,27 @@ MicroduckV611RollRlCfg.experiment_name = "v6.11-FaceUpStand"
 MicroduckV611RollRlCfg.run_name = "v6.11-FaceUpStand"
 MicroduckV611RollRlCfg.algorithm.learning_rate = 1e-5
 MicroduckV611RollRlCfg.algorithm.schedule = "fixed"
+
+
+def make_microduck_v612_roll_env_cfg(play: bool = False, rough: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = make_microduck_v611_roll_env_cfg(play=play, rough=rough)
+    cfg.curriculum.pop("ground_state_mix")
+    cfg.curriculum.pop("v62_push_magnitude", None)
+    cfg.events.pop("v62_push_once", None)
+    term = cfg.events["set_ground_state"]
+    term.func = mdp.reset_settled_faceup
+    term.params = {"bank_path": os.environ.get("MICRODUCK_GROUND_DEMOS")}
+    return cfg
+
+
+MicroduckV612RollRlCfg = deepcopy(MicroduckV611RollRlCfg)
+MicroduckV612RollRlCfg.experiment_name = "v6.12-GroundedFaceUp"
+MicroduckV612RollRlCfg.run_name = "v6.12-GroundedFaceUp"
+MicroduckV612RollRlCfg.actor.class_name = "mjlab_microduck.tasks.ground_imitation.GroundedActor"
+_ground_ppo = asdict(MicroduckV611RollRlCfg.algorithm)
+_ground_ppo.pop("class_name")
+_ground_ppo["num_mini_batches"] = 16
+MicroduckV612RollRlCfg.algorithm = GroundImitationCfg(**_ground_ppo, demonstration_file=os.environ.get("MICRODUCK_GROUND_DEMOS"))
+MicroduckV612RollRlCfg.num_steps_per_env = 600
+MicroduckV612RollRlCfg.max_iterations = 64
+MicroduckV612RollRlCfg.save_interval = 1

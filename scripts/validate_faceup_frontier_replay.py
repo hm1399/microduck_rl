@@ -82,6 +82,71 @@ def protected_start_score(reference: dict, current: dict) -> dict:
     return {"total": total, "passed": total - len(lost), "lost": lost}
 
 
+def settled_faceup_cases(replay, seeds, count):
+    """Select valid quiet starts by physics alone, before any action from the candidate."""
+    groups = {}
+    for seed in seeds:
+        rng = np.random.default_rng(seed)
+        cases, skipped = [], []
+        for index in range(count * 10):
+            yaw = rng.uniform(-math.pi, math.pi)
+            joints = replay.policy.default_pose + np.deg2rad(rng.uniform(-5., 5., 14))
+            try:
+                result = run_case(replay, quat_yaw_tilt(yaw, 90., "face_up"), joints,
+                                  protocol="training", settled=True)
+            except ValueError as exc:
+                if "floor contact" not in str(exc) and "Invalid settled ground start" not in str(exc):
+                    raise
+                skipped.append({"index": index, "reason": str(exc)})
+                continue
+            cases.append(dict(index=index, yaw_rad=yaw, joint_targets=joints.tolist(), **result))
+            if len(cases) == count:
+                break
+        if len(cases) != count:
+            raise ValueError(f"Insufficient quiet starts for seed {seed}")
+        groups[str(seed)] = dict(passed=sum(c["pass"] for c in cases), cases=cases, skipped=skipped)
+    return groups
+
+
+def score_ground_snapshot(policy: Path, reference: dict, destination: Path) -> dict:
+    replay = StandupReplay(policy, TRAIN_REPO / MICRODUCK_XML, 7.4, .1, 200, 1., 1., 5., 5., 0.,
+                           use_projected_gravity=True)
+    standard = run_case(replay, GROUND_STARTS["face_up"], protocol="training", settled=True)
+    report = evaluate(policy, angles=PROTECTED_ANGLES)
+    protected = protected_start_score(reference, report)
+    variants = settled_faceup_cases(replay, (62001, 62002), 2)
+    score = {"protected": protected, "face_up": standard["pass"], "confirmed_s": standard["first_recovery_s"],
+             "stood_until_s": standard["success_s"], "variants_passed": sum(v["passed"] for v in variants.values()),
+             "variants_total": 4, "policy_sha256": hashlib.sha256(policy.read_bytes()).hexdigest(),
+             "file": destination.name}
+    report.update(policy=str(policy.resolve()), ground_start="settled", cases={"face_up": standard},
+                  variants=variants, score=score)
+    tmp = destination.with_suffix(".tmp")
+    tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    tmp.replace(destination)
+    return score
+
+
+def score_ground_finalists(out, evaluations, before, holdout_seeds):
+    eligible = [e for e in evaluations if e["score"]["face_up"] and e["score"]["protected"]["passed"] == 63]
+    if not eligible:
+        return {"eligible": [], "primary": None, "adoptable": False}
+    chosen = min(eligible, key=lambda e: (-e["score"]["variants_passed"], e["score"]["confirmed_s"], e["updates"]))
+    groups = {}
+    for label, policy in (("original", before), ("candidate", out / chosen["policy"])):
+        replay = StandupReplay(policy, TRAIN_REPO / MICRODUCK_XML, 7.4, .1, 200, 1., 1., 5., 5., 0.,
+                               use_projected_gravity=True)
+        groups[label] = settled_faceup_cases(replay, holdout_seeds, 8)
+    for seed, current in groups["candidate"].items():
+        old = groups["original"][seed]
+        if [c["takeover"] for c in current["cases"]] != [c["takeover"] for c in old["cases"]]:
+            raise RuntimeError(f"Independent grounded starts changed for seed {seed}")
+    (out / "final_holdout.json").write_text(json.dumps(groups, indent=2, allow_nan=False) + "\n")
+    return {"eligible": [e["updates"] for e in eligible], "primary": chosen["updates"],
+            "holdout": {label: {s: g["passed"] for s, g in v.items()} for label, v in groups.items()},
+            "adoptable": all(g["passed"] >= 6 for g in groups["candidate"].values())}
+
+
 def score_trend_snapshot(policy: Path, reference: dict, destination: Path) -> dict:
     """Use the exact old cases, 22-degree target and four ground starts for this individual export."""
     report = evaluate(policy, angles=(*PROTECTED_ANGLES, 22.0), include_ground=True)

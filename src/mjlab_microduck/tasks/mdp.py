@@ -2,7 +2,9 @@
 
 import math
 import os
+import json
 from dataclasses import dataclass as _dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -4586,6 +4588,43 @@ def set_random_ground_state(
             limits = asset.data.joint_pos_limits[stand_env_ids][:, servo_ids]
             current = torch.clamp(current, limits[..., 0], limits[..., 1])
             env.sim.data.qpos[stand_env_ids.unsqueeze(1).long(), cols.unsqueeze(0)] = current
+
+
+def reset_settled_faceup(env, env_ids, bank_path: str | None = None, asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG):
+    """Start the recovery clock at a measured, quiet, head-on-floor takeover."""
+    if env_ids is None:
+        env_ids = torch.arange(env.num_envs, device=env.device)
+    ids = env_ids.long()
+    asset = env.scene[asset_cfg.name]
+    if not hasattr(env, "_faceup_takeovers"):
+        if bank_path:
+            with np.load(bank_path, allow_pickle=False) as bank:
+                qpos, qvel, names = bank["qpos"], bank["qvel"], bank["joint_names"].tolist()
+        else:
+            sample = json.loads(Path(__file__).with_name("settled_faceup_home.json").read_text())
+            qpos, qvel, names = np.asarray(sample["qpos"]), np.asarray(sample["qvel"]), sample["joint_names"]
+        if (qpos.ndim != 2 or not len(qpos) or qpos.shape[1] != 21 or qvel.shape != (len(qpos), 20)
+                or not np.isfinite(qpos).all() or not np.isfinite(qvel).all()
+                or not np.allclose(np.linalg.norm(qpos[:, 3:7], axis=1), 1., atol=1e-5)
+                or np.any(np.linalg.norm(qvel[:, :3], axis=1) > .01)
+                or np.any(np.linalg.norm(qvel[:, 3:6], axis=1) > .05)):
+            raise ValueError("Expected settled MicroDuck root and 14 servo states")
+        joint_ids, joint_names = asset.find_joints(names, preserve_order=True)
+        if list(joint_names) != names or sorted(joint_ids) != sorted(_servo_joint_ids(env, asset)):
+            raise ValueError("Takeover servo names do not match the simulated robot")
+        env._faceup_takeovers = (torch.as_tensor(qpos, device=env.device, dtype=torch.float32),
+                                 torch.as_tensor(qvel, device=env.device, dtype=torch.float32), joint_ids)
+    poses, speeds, joint_ids = env._faceup_takeovers
+    draw = torch.randint(len(poses), (len(ids),), device=env.device)
+    pose, speed = poses[draw], speeds[draw]
+    root = pose[:, :7].clone()
+    root[:, :3] += env.scene.env_origins[ids]
+    asset.write_root_link_pose_to_sim(root, env_ids=ids)
+    # MuJoCo free-joint rotational qvel is in the body frame. The entity API takes world velocity.
+    root_vel = torch.cat([speed[:, :3], quat_apply(root[:, 3:7], speed[:, 3:6])], dim=-1)
+    asset.write_root_link_velocity_to_sim(root_vel, env_ids=ids)
+    asset.write_joint_state_to_sim(pose[:, 7:], speed[:, 6:], joint_ids=joint_ids, env_ids=ids)
+    _reset_v62_recovery_state(env, ids, push_episode=torch.zeros_like(ids, dtype=torch.bool))
 
 
 def set_random_v6_standup_state(

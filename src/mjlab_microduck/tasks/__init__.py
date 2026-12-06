@@ -36,10 +36,12 @@ from .microduck_roll_env_cfg import (
     make_microduck_v69_roll_env_cfg,
     make_microduck_v610_roll_env_cfg,
     make_microduck_v611_roll_env_cfg,
+    make_microduck_v612_roll_env_cfg,
     MicroduckV68RollRlCfg,
     MicroduckV69RollRlCfg,
     MicroduckV610RollRlCfg,
     MicroduckV611RollRlCfg,
+    MicroduckV612RollRlCfg,
 )
 from .microduck_standup_env_cfg import (
     make_microduck_standup_env_cfg,
@@ -186,6 +188,15 @@ register_mjlab_task(
     env_cfg=make_microduck_v611_roll_env_cfg(),
     play_env_cfg=make_microduck_v611_roll_env_cfg(play=True),
     rl_cfg=MicroduckV611RollRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Grounded face-up skill with independent rollouts and offline demonstrations.
+register_mjlab_task(
+    task_id="v6.12-GroundedFaceUp",
+    env_cfg=make_microduck_v612_roll_env_cfg(),
+    play_env_cfg=make_microduck_v612_roll_env_cfg(play=True),
+    rl_cfg=MicroduckV612RollRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
