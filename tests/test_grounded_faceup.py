@@ -47,3 +47,32 @@ def test_original_and_native_actor_checkpoints_preserve_upright_actions_and_expo
     restored = GroundedActor(**cfg)
     restored.load_state_dict(policy.state_dict())
     torch.testing.assert_close(restored(obs), result)
+
+
+def test_level_actor_preserves_original_on_load_and_protects_legs_with_level_head():
+    from mjlab_microduck.tasks.level_recovery import LevelRecoveryActor
+    from mjlab_microduck.tasks.microduck_roll_env_cfg import make_microduck_v613_roll_env_cfg
+
+    assert make_microduck_v613_roll_env_cfg().rewards["level_standing_head"].func is mdp.level_head_standing_reward
+    rows = torch.zeros(3, 61)
+    for i, angle in enumerate((0., 20., 90.)):
+        rows[i, 3:6] = torch.tensor([math.sin(math.radians(angle)), 0., -math.cos(math.radians(angle))])
+    obs = TensorDict({"actor": rows}, batch_size=[3])
+    cfg = dict(obs=obs, obs_groups={"actor":["actor"]}, obs_set="actor", output_dim=14, hidden_dims=[16], obs_normalization=True)
+    base, level = MLPModel(**cfg), LevelRecoveryActor(**cfg)
+    level.load_state_dict(base.state_dict())
+    torch.testing.assert_close(level(obs), base(obs), rtol=0, atol=0)
+    with torch.no_grad():
+        level.mlp.fitted.fill_(1.)
+        level.mlp.head_target.fill_(.04)
+        level.mlp.poses.fill_(1.)
+    result = level(obs)
+    torch.testing.assert_close(result[0,5:9], level.mlp.head_target)
+    torch.testing.assert_close(result[0,:5], base(obs)[0,:5])
+    torch.testing.assert_close(result[0,9:], base(obs)[0,9:])
+    torch.testing.assert_close(result[1], base(obs)[1])
+    assert not torch.allclose(result[2], base(obs)[2])
+    torch.testing.assert_close(level.as_onnx(False)(rows), result)
+    restored = LevelRecoveryActor(**cfg)
+    restored.load_state_dict(level.state_dict())
+    torch.testing.assert_close(restored(obs), result, rtol=0, atol=0)

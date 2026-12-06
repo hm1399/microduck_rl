@@ -101,7 +101,15 @@ def run_case(
             samples = samples[:terminal + 1]
             hold = samples[terminal - steps_5s + 1:]
     final = samples[-1]
+    level = {}
+    if "head_world_roll_deg" in final and success_s is not None:
+        # The exact 250 post-confirmation samples which earned the five-second hold.
+        for axis in ("roll", "pitch"):
+            values = [abs(frame[f"head_world_{axis}_deg"]) for frame in hold]
+            level[f"head_{axis}_p95_deg"] = float(np.percentile(values, 95))
+        level["level_pass"] = max(level.values()) <= 5.
     return {
+        **level,
         **({"takeover": takeover} if settled else {}),
         "initial_height_m": initial_height,
         "protocol": protocol,

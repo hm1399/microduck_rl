@@ -6708,6 +6708,16 @@ def v63_session_timeout(env: ManagerBasedRlEnv, **params) -> torch.Tensor:
     return env._v63_session_timed_out
 
 
+def level_head_standing_reward(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """World vertical along jaw_soft's HOME +X axis, rewarded only on valid standing frames."""
+    asset = env.scene[_DEFAULT_ASSET_CFG.name]
+    if not hasattr(env, "_level_head_body_id"):
+        (env._level_head_body_id,), _ = asset.find_bodies("jaw_soft")
+    w, x, y, z = asset.data.body_link_quat_w[:, env._level_head_body_id].unbind(-1)
+    up = (2 * (x*z - w*y)).clamp(-1., 1.)
+    return torch.exp(-(1.-up) / (1.-math.cos(math.radians(8.)))) * _v62_standing_valid(env)
+
+
 def head_ground_contact_near_standing(
     env: ManagerBasedRlEnv,
     sensor_name: str = "head_ground_contact",

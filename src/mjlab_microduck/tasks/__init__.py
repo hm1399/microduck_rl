@@ -37,11 +37,13 @@ from .microduck_roll_env_cfg import (
     make_microduck_v610_roll_env_cfg,
     make_microduck_v611_roll_env_cfg,
     make_microduck_v612_roll_env_cfg,
+    make_microduck_v613_roll_env_cfg,
     MicroduckV68RollRlCfg,
     MicroduckV69RollRlCfg,
     MicroduckV610RollRlCfg,
     MicroduckV611RollRlCfg,
     MicroduckV612RollRlCfg,
+    MicroduckV613RollRlCfg,
 )
 from .microduck_standup_env_cfg import (
     make_microduck_standup_env_cfg,
@@ -197,6 +199,15 @@ register_mjlab_task(
     env_cfg=make_microduck_v612_roll_env_cfg(),
     play_env_cfg=make_microduck_v612_roll_env_cfg(play=True),
     rl_cfg=MicroduckV612RollRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Grounded recovery with a learned state-based motion selector and level standing head.
+register_mjlab_task(
+    task_id="v6.13-LevelFaceUp",
+    env_cfg=make_microduck_v613_roll_env_cfg(),
+    play_env_cfg=make_microduck_v613_roll_env_cfg(play=True),
+    rl_cfg=MicroduckV613RollRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

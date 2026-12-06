@@ -110,7 +110,9 @@ def evaluate(policy: Path, out: Path, cases: int, seed: int, frontier: bool = Fa
 
 
 def actor_difference(reference: dict, current: dict) -> dict:
-    if "mlp.gravity_mean" in current and "mlp.gravity_mean" not in reference:
+    if "mlp.raw_mean" in current and "mlp.raw_mean" not in reference:
+        reference = {"mlp.base." + k[4:] if k.startswith("mlp.") else k:v for k,v in reference.items()}
+    elif "mlp.gravity_mean" in current and "mlp.gravity_mean" not in reference:
         expected = {k: v for k, v in reference.items() if not k.startswith("mlp.")}
         for key, value in reference.items():
             if key.startswith("mlp."):
@@ -174,19 +176,26 @@ def main() -> int:
     parser.add_argument("--initial-std-scale", type=float, default=1.0,
                         help="Multiply the checkpoint's action standard deviations once before the first rollout")
     parser.add_argument("--ground-demonstrations", type=Path, help="Validated face-up trajectories and v6 rehearsal bank for v6.12")
+    parser.add_argument("--previous-policy", type=Path, help="Locked v6.12 round 53 ONNX for v6.13 paired blind comparison")
     parser.add_argument("--ground-holdout-seeds", type=int, nargs=2, default=(63001, 63002),
-                        help="Two fresh seeds for the locked finalist's eight paired supines per group")
+                        help="Two fresh seeds for paired supines (16 per group for v6.13, otherwise eight)")
     parser.add_argument("--frontier-arm", choices=("control", "candidate"),
                         help="Original v6 comparison with projected gravity and fixed 21°/22.5° acceptance.")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
-    grounded = args.task == "v6.12-GroundedFaceUp"
+    level = args.task == "v6.13-LevelFaceUp"
+    grounded = level or args.task == "v6.12-GroundedFaceUp"
     if bool(args.ground_demonstrations) != grounded:
-        parser.error("v6.12-GroundedFaceUp requires --ground-demonstrations and its protected reference")
+        parser.error("Grounded face-up tasks require --ground-demonstrations and its protected reference")
     if grounded:
         args.check_retention = args.retention_trend = True
         seeds = set(args.ground_holdout_seeds)
-        if len(seeds) != 2 or seeds.intersection({61001, 61002, 62001, 62002}) or min(seeds) < 0:
+        used = {61001,61002,62001,62002}
+        if level:
+            used.update((63001,63002,64001,64002,71001,71002,71101,71102,71301,71320,72001,72002))
+            if not args.previous_policy or not args.previous_policy.is_file():
+                parser.error("v6.13 requires the previous independent policy for paired comparison")
+        if len(seeds) != 2 or seeds.intersection(used) or min(seeds) < 0:
             parser.error("Choose two distinct holdout seeds independent of training and per-round screening")
     if args.task == "v6.11-FaceUpStand":
         if args.frontier_arm == "control":
@@ -205,7 +214,7 @@ def main() -> int:
     if args.retention_reference and not args.check_retention:
         parser.error("--retention-reference requires --check-retention")
     if args.retention_trend and (not args.retention_reference or not (grounded or args.task == "v6.11-FaceUpStand")):
-        parser.error("per-update trend evaluation requires v6.11/v6.12 and its fixed retention reference")
+        parser.error("per-update trend evaluation requires a supported face-up task and its fixed retention reference")
     if args.resume_segment and not args.retention_trend:
         parser.error("--resume-segment requires --retention-trend")
     if not (0 < args.initial_std_scale <= 1):
@@ -275,6 +284,11 @@ def main() -> int:
         from mjlab_microduck.tasks.ground_imitation import GroundRecoveryMLP
         manifest["frozen_balance"] = dict(balance_deg=GroundRecoveryMLP.balance_deg, recovery_deg=GroundRecoveryMLP.recovery_deg,
                                           normalization="frozen_original", num_mini_batches=agent.algorithm.num_mini_batches)
+        if level:
+            for path in (repo/"scripts/validate_level_recovery.py", repo/"src/mjlab_microduck/tasks/level_recovery.py"):
+                manifest["source_sha256"][str(path.relative_to(repo))] = hashlib.sha256(path.read_bytes()).hexdigest()
+            manifest["previous_policy_sha256"] = hashlib.sha256(args.previous_policy.read_bytes()).hexdigest()
+            manifest["frozen_balance"]["level_head"] = "HOME head after low tilt and angular velocity, v4-calibrated"
     report_path = out / "report.json"
     if args.frontier_arm:
         manifest.update(frontier_arm=args.frontier_arm, reset_parameters=cfg.events["set_ground_state"].params,
@@ -317,7 +331,7 @@ def main() -> int:
                     times = ["—" if s[k] is None else f"{s[k]:.2f}" for k in ("confirmed_s", "stood_until_s")]
                     lines.append(f"| {row['updates']} | {'通过' if s['face_up'] else '未通过'} | "
                                  f"{times[0]} | {times[1]} | "
-                                 f"{s['protected']['passed']}/63 | {s['variants_passed']}/4 |")
+                                 f"{s['protected']['passed']}/63 | {s['variants_passed']}/{s['variants_total']} |")
             dest = out / "training_log.md"
             staging = dest.with_suffix(".tmp")
             staging.write_text("\n".join(lines) + "\n")
@@ -331,10 +345,12 @@ def main() -> int:
 
     def queue_replay(policy, entry):
         from validate_faceup_frontier_replay import score_ground_snapshot, score_trend_snapshot
+        score_fn = score_ground_snapshot if grounded else score_trend_snapshot
+        if level:
+            from validate_level_recovery import score_snapshot as score_fn
         target = out / f"{policy.stem}_trend.json"
         entry["replay_status"] = "queued"
-        pending[pool.submit(score_ground_snapshot if grounded else score_trend_snapshot,
-                            policy, fixed_reference, target)] = entry
+        pending[pool.submit(score_fn, policy, fixed_reference, target)] = entry
 
     def collect_replays(*, wait=False):
         for future, entry in list(pending.items()):
@@ -343,7 +359,7 @@ def main() -> int:
             score = future.result()
             entry.update(replay_status="complete", score=score)
             del pending[future]
-            target = (f"settled face-up {int(score['face_up'])}/1, other supines {score['variants_passed']}/4"
+            target = (f"settled face-up {int(score['face_up'])}/1, other supines {score['variants_passed']}/{score['variants_total']}"
                       if grounded else f"22deg {score['rear22']['passed']}/{score['rear22']['total']}, "
                       f"90deg {sum(score['ground'].values())}/{len(score['ground'])}")
             print(f"[trend] update {entry['updates']}: retained {score['protected']['passed']}/"
@@ -486,7 +502,12 @@ def main() -> int:
                 actor.load_state_dict(torch.load(checkpoint, map_location=args.device, weights_only=False)["actor_state_dict"])
                 original_policy = export_runner_policy(runner, out / "original_v6.onnx", str(checkpoint))
                 actor.load_state_dict(current)
-            manifest["selection"] = score_ground_finalists(out, manifest["evaluations"], original_policy, args.ground_holdout_seeds)
+            if level:
+                from validate_level_recovery import score_finalists
+                manifest["selection"] = score_finalists(out, manifest["evaluations"], original_policy,
+                                                        args.ground_holdout_seeds, args.previous_policy.resolve())
+            else:
+                manifest["selection"] = score_ground_finalists(out, manifest["evaluations"], original_policy, args.ground_holdout_seeds)
         manifest["status"] = "completed"
     except RegressionDetected as exc:
         manifest["status"] = "stopped_on_regression"

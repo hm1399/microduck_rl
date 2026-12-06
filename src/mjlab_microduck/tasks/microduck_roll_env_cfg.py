@@ -137,3 +137,17 @@ MicroduckV612RollRlCfg.algorithm = GroundImitationCfg(**_ground_ppo, demonstrati
 MicroduckV612RollRlCfg.num_steps_per_env = 600
 MicroduckV612RollRlCfg.max_iterations = 64
 MicroduckV612RollRlCfg.save_interval = 1
+
+
+def make_microduck_v613_roll_env_cfg(play: bool = False, rough: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = make_microduck_v612_roll_env_cfg(play=play, rough=rough)
+    cfg.rewards["level_standing_head"] = RewardTermCfg(func=mdp.level_head_standing_reward, weight=2.0)
+    return cfg
+
+
+MicroduckV613RollRlCfg = deepcopy(MicroduckV612RollRlCfg)
+MicroduckV613RollRlCfg.experiment_name = MicroduckV613RollRlCfg.run_name = "v6.13-LevelFaceUp"
+MicroduckV613RollRlCfg.actor.class_name = "mjlab_microduck.tasks.level_recovery.LevelRecoveryActor"
+MicroduckV613RollRlCfg.algorithm.class_name = "mjlab_microduck.tasks.level_recovery.LevelImitationPpo"
+MicroduckV613RollRlCfg.algorithm.imitation_lr = .001
+MicroduckV613RollRlCfg.max_iterations = 24
