@@ -18,7 +18,7 @@ def _quat_pitch_deg(deg: float) -> list[float]:
 
 def test_standup_alldir_cfg_invariants():
     cfg = make_microduck_standup_alldir_env_cfg()
-    assert cfg.episode_length_s == 10.0
+    assert cfg.episode_length_s == 8.0
 
     # 61D obs contract preserved (all 3 command slots present)
     actor_terms = cfg.observations["actor"].terms
@@ -46,7 +46,8 @@ def test_standup_alldir_cfg_invariants():
     assert "feet_ground_contact" in sensor_names
     assert cfg.rewards["head_tripod_contact"].weight < 0
     assert cfg.rewards["head_near_standing_contact"].weight < 0
-    assert cfg.rewards["pose_stand_legs"].weight == 0.5
+    assert cfg.rewards["pose_stand_legs"].func is microduck_mdp.pose_target_match_head_clear
+    assert cfg.rewards["pose_stand_legs"].weight == 1.5
     assert cfg.rewards["upright_progress"].weight > 0
     assert cfg.rewards["level_head_standing"].weight > 0
 
@@ -57,16 +58,39 @@ def test_standup_alldir_cfg_invariants():
     assert ar_stages[-1]["weight"] == -0.60
     assert ar_stages[-1]["step"] == 3500 * 24
 
-    # All 4 ground directions exposed from step 0
-    stage0 = cfg.curriculum["ground_state_mix"].params["param_stages"][0]["params"]
+    # Stage 0 locks in standing+sitting bootstrap (80%); Stage 1 (iter 500) opens all 4 ground directions
+    stages = cfg.curriculum["ground_state_mix"].params["param_stages"]
+    stage0 = stages[0]["params"]
+    stage1 = stages[1]["params"]
     assert stage0 == ALLDIR_GROUND_STATE_STAGES[0]["params"]
-    assert stage0["prone_prob"] == 0.50
-    assert stage0["face_down_prob"] > 0 and stage0["side_prob"] > 0
-    assert 1.0 - stage0["face_down_prob"] - stage0["side_prob"] > 0
+    assert stage0["standing_prob"] + stage0["sitting_prob"] == 0.80
+    assert stages[1]["step"] == 500 * 24
+    assert stage1["prone_prob"] == 0.60
+    assert stage1["face_down_prob"] > 0 and stage1["side_prob"] > 0
+    assert 1.0 - stage1["face_down_prob"] - stage1["side_prob"] > 0
 
     # Exact-zero head/body command probability for deployment idle parity
     assert cfg.commands["head_pose"].zero_command_prob == 0.50
     assert cfg.commands["body_pose"].zero_command_prob == 0.50
+    assert MicroduckStandUpAllDirRlCfg.algorithm.entropy_coef == 0.01
+
+
+def test_pose_target_match_head_clear_zeros_head_contact_envs(monkeypatch):
+    monkeypatch.setattr(
+        microduck_mdp,
+        "pose_target_match",
+        lambda env, **kwargs: torch.tensor([0.9, 0.8, 0.7]),
+    )
+    head_found = torch.tensor([[0.0], [1.0], [0.0]])
+    env = SimpleNamespace(
+        num_envs=3,
+        device=torch.device("cpu"),
+        scene=SimpleNamespace(
+            sensors={"head_ground_contact": SimpleNamespace(data=SimpleNamespace(found=head_found))}
+        ),
+    )
+    val = microduck_mdp.pose_target_match_head_clear(env)
+    assert torch.allclose(val, torch.tensor([0.9, 0.0, 0.7]))
 
 
 def test_head_tripod_contact_cost_targets_30_and_63_deg_not_flat_or_standing():

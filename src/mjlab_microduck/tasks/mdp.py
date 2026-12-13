@@ -6772,6 +6772,19 @@ def head_tripod_contact_cost(
     return (head_contact & both_feet & (tilt_deg < max_tilt_deg)).float()
 
 
+def pose_target_match_head_clear(
+    env: ManagerBasedRlEnv,
+    head_sensor_name: str = "head_ground_contact",
+    **kwargs,
+) -> torch.Tensor:
+    """``pose_target_match`` gated to head-off-floor frames so tripods earn 0."""
+    base = pose_target_match(env, **kwargs)
+    head_contact = _sensor_any_contact(env, head_sensor_name)
+    if head_contact is None:
+        return base
+    return base * (~head_contact).float()
+
+
 def body_pose_tracking_6d(
     env: ManagerBasedRlEnv,
     command_name: str = "body_pose",

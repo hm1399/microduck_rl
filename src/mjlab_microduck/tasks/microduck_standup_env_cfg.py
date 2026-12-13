@@ -1807,54 +1807,54 @@ def make_microduck_v67_standup_env_cfg(
     return cfg
 
 
-# Scheme C v2 (all-direction native standup): fixes the 3 empirical failure modes
-# observed in standup-native-v1 (4000 iters, 0/4 settled, 0/8 pushes):
-#   1. Disable body_pose_tracking distraction + conflict-relax (keep full stand weights).
-#   2. Add head_ground_contact sensor + head_tripod_contact & near-standing head penalties,
-#      reduce ungated pose_stand_legs (2.0 -> 0.5), add potential-based upright_progress
-#      and level_head_standing_reward (zero-command head_pose).
-#   3. Expose all 4 ground directions from step 0 while exploration is fresh, delay
-#      action_rate_l2 ramp (-0.05 -> -0.60 at iter 3500), halve body_ang_vel (-0.025),
-#      ramp pushes up to ±0.80 m/s, and enable bilateral symmetry mirror loss.
+# Scheme C v3 (all-direction native standup): fixes both standup-native-v1's tripod
+# local optima AND standup-alldir-v2's iter 0-478 entropy-farming / bootstrap failure:
+#   1. Iter 0-500: strong 80% standing+sitting bootstrap + standard entropy_coef=0.01
+#      + head-clear gated pose_stand_legs (1.5 when upright, 0 when head touches floor).
+#   2. Iter 500+: introduce all 4 ground directions (face_down, left/right side, face_up)
+#      while action_rate_l2 is still light (-0.05) and body_ang_vel is halved (-0.025).
+#   3. Disable body_pose_tracking distraction; keep head_tripod_contact (-3.5),
+#      head_near_standing_contact (-2.0), upright_progress (+2.0), level_head_standing (+1.0),
+#      pushes up to ±0.80 m/s, and bilateral symmetry mirror loss (0.5).
 ALLDIR_GROUND_STATE_STAGES = [
     {
         "step": 0,
         "params": {
-            "standing_prob": 0.30, "sitting_prob": 0.20, "prone_prob": 0.50,
-            "face_down_prob": 0.40, "side_prob": 0.35,
+            "standing_prob": 0.45, "sitting_prob": 0.35, "prone_prob": 0.20,
+            "face_down_prob": 1.00, "side_prob": 0.00,
             "so3_prob": 0.0, "joint_random_prob": 0.0, "joint_range_frac": 0.50,
             "sitting_joint_noise_std": 0.08, "standing_joint_noise_std": 0.04,
             "sitting_tilt_max": math.radians(5),
         },
     },
     {
-        "step": 1000 * 24,
+        "step": 500 * 24,
         "params": {
-            "standing_prob": 0.20, "sitting_prob": 0.15, "prone_prob": 0.65,
+            "standing_prob": 0.25, "sitting_prob": 0.15, "prone_prob": 0.60,
+            "face_down_prob": 0.40, "side_prob": 0.35,
+            "so3_prob": 0.0, "joint_random_prob": 0.0, "joint_range_frac": 0.60,
+            "sitting_joint_noise_std": 0.10, "standing_joint_noise_std": 0.05,
+            "sitting_tilt_max": math.radians(6),
+        },
+    },
+    {
+        "step": 1500 * 24,
+        "params": {
+            "standing_prob": 0.20, "sitting_prob": 0.10, "prone_prob": 0.70,
             "face_down_prob": 0.35, "side_prob": 0.35,
-            "so3_prob": 0.20, "joint_random_prob": 0.20, "joint_range_frac": 0.70,
-            "sitting_joint_noise_std": 0.10, "standing_joint_noise_std": 0.06,
+            "so3_prob": 0.25, "joint_random_prob": 0.25, "joint_range_frac": 0.75,
+            "sitting_joint_noise_std": 0.12, "standing_joint_noise_std": 0.07,
             "sitting_tilt_max": math.radians(8),
         },
     },
     {
-        "step": 2500 * 24,
+        "step": 3000 * 24,
         "params": {
             "standing_prob": 0.15, "sitting_prob": 0.10, "prone_prob": 0.75,
             "face_down_prob": 0.34, "side_prob": 0.33,
-            "so3_prob": 0.50, "joint_random_prob": 0.45, "joint_range_frac": 0.85,
-            "sitting_joint_noise_std": 0.12, "standing_joint_noise_std": 0.08,
-            "sitting_tilt_max": math.radians(10),
-        },
-    },
-    {
-        "step": 3500 * 24,
-        "params": {
-            "standing_prob": 0.15, "sitting_prob": 0.10, "prone_prob": 0.75,
-            "face_down_prob": 0.34, "side_prob": 0.33,
-            "so3_prob": 0.70, "joint_random_prob": 0.60, "joint_range_frac": 0.95,
+            "so3_prob": 0.55, "joint_random_prob": 0.50, "joint_range_frac": 0.90,
             "sitting_joint_noise_std": 0.14, "standing_joint_noise_std": 0.10,
-            "sitting_tilt_max": math.radians(12),
+            "sitting_tilt_max": math.radians(10),
         },
     },
 ]
@@ -1864,9 +1864,9 @@ def make_microduck_standup_alldir_env_cfg(
     play: bool = False,
     rough: bool = False,
 ) -> ManagerBasedRlEnvCfg:
-    """Scheme C v2: single-network all-direction stand-up without tripod local optima."""
+    """Scheme C v3: single-network all-direction stand-up with solid standing bootstrap."""
     cfg = make_microduck_standup_env_cfg(play=play, rough=rough)
-    cfg.episode_length_s = 10.0
+    cfg.episode_length_s = 8.0
 
     # 1. Remove body-pose & wide head-pose distractions; preserve 61D obs contract with
     #    tiny alive noise + explicit exact-zero sampling for deployment idle parity.
@@ -1912,8 +1912,18 @@ def make_microduck_standup_alldir_env_cfg(
     if "head_ground_contact" not in existing_sensors:
         cfg.scene.sensors = tuple(cfg.scene.sensors) + (head_ground_cfg,)
 
-    # Cut ungated leg-pose free lunch in 63° tripod (standing_composite covers upright leg pose).
-    cfg.rewards["pose_stand_legs"].weight = 0.5
+    # Gate leg-pose reward to head-off-floor frames: keeps fast standing bootstrap
+    # (1.5 when upright/sitting) while paying 0.0 in 30°/63° head-feet tripods.
+    cfg.rewards["pose_stand_legs"] = RewardTermCfg(
+        func=microduck_mdp.pose_target_match_head_clear,
+        weight=1.5,
+        params={
+            "head_sensor_name": "head_ground_contact",
+            "std": 0.5,
+            "joint_indices": _LEG_JOINTS,
+            "target_overrides": None,
+        },
+    )
     cfg.rewards["head_tripod_contact"] = RewardTermCfg(
         func=microduck_mdp.head_tripod_contact_cost,
         weight=-3.5,
@@ -2074,6 +2084,6 @@ MicroduckV67StandUpRlCfg.run_name = "v6.7-StandUp"
 MicroduckStandUpAllDirRlCfg = deepcopy(MicroduckStandUpRlCfg)
 MicroduckStandUpAllDirRlCfg.experiment_name = "microduck_stand_alldir"
 MicroduckStandUpAllDirRlCfg.run_name = "microduck_stand_alldir"
-MicroduckStandUpAllDirRlCfg.algorithm.entropy_coef = 0.015
+MicroduckStandUpAllDirRlCfg.algorithm.entropy_coef = 0.01
 MicroduckStandUpAllDirRlCfg.algorithm.symmetry_cfg = deepcopy(SYMMETRY_CFG)
 MicroduckStandUpAllDirRlCfg.max_iterations = 5_000
