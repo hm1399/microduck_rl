@@ -6747,6 +6747,31 @@ def head_ground_contact_near_standing(
     return contact.float() * h * t
 
 
+def head_tripod_contact_cost(
+    env: ManagerBasedRlEnv,
+    head_sensor_name: str = "head_ground_contact",
+    feet_sensor_name: str = "feet_ground_contact",
+    max_tilt_deg: float = 75.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost when head and both feet touch the floor while tilted below ``max_tilt_deg``.
+
+    Directly breaks the 30° face-down and 63° face-up/side head-feet tripod local optima
+    without penalizing flat lying/rolling (>75° tilt) or valid standing (head clear).
+    Returns >= 0, so pair with a NEGATIVE reward weight.
+    """
+    head_contact = _sensor_any_contact(env, head_sensor_name)
+    if head_contact is None or feet_sensor_name not in env.scene.sensors:
+        return torch.zeros(env.num_envs, device=env.device)
+    found = env.scene.sensors[feet_sensor_name].data.found
+    both_feet = (found.reshape(env.num_envs, 2, -1) > 0).any(dim=-1).all(dim=-1)
+    asset: Entity = env.scene[asset_cfg.name]
+    quat = asset.data.root_link_quat_w
+    cos_tilt = (1.0 - 2.0 * (quat[:, 1] ** 2 + quat[:, 2] ** 2)).clamp(-1.0, 1.0)
+    tilt_deg = torch.rad2deg(torch.acos(cos_tilt))
+    return (head_contact & both_feet & (tilt_deg < max_tilt_deg)).float()
+
+
 def body_pose_tracking_6d(
     env: ManagerBasedRlEnv,
     command_name: str = "body_pose",

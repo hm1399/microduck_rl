@@ -47,6 +47,7 @@ from .microduck_roll_env_cfg import (
 )
 from .microduck_standup_env_cfg import (
     make_microduck_standup_env_cfg,
+    make_microduck_standup_alldir_env_cfg,
     make_microduck_v6_standup_env_cfg,
     make_microduck_v61_standup_env_cfg,
     make_microduck_v62_standup_env_cfg,
@@ -57,6 +58,7 @@ from .microduck_standup_env_cfg import (
     make_microduck_v66_standup_env_cfg,
     make_microduck_v67_standup_env_cfg,
     MicroduckStandUpRlCfg,
+    MicroduckStandUpAllDirRlCfg,
     MicroduckV6StandUpRlCfg,
     MicroduckV61StandUpRlCfg,
     MicroduckV62StandUpRlCfg,
@@ -234,6 +236,15 @@ register_mjlab_task(
     env_cfg=make_microduck_standup_env_cfg(rough=True),
     play_env_cfg=make_microduck_standup_env_cfg(play=True, rough=True),
     rl_cfg=MicroduckStandUpRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Scheme C v2: all-direction native stand-up (anti-tripod + symmetry + delayed smoothing)
+register_mjlab_task(
+    task_id="Mjlab-StandUp-AllDir-Flat-MicroDuck",
+    env_cfg=make_microduck_standup_alldir_env_cfg(),
+    play_env_cfg=make_microduck_standup_alldir_env_cfg(play=True),
+    rl_cfg=MicroduckStandUpAllDirRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

@@ -1807,6 +1807,193 @@ def make_microduck_v67_standup_env_cfg(
     return cfg
 
 
+# Scheme C v2 (all-direction native standup): fixes the 3 empirical failure modes
+# observed in standup-native-v1 (4000 iters, 0/4 settled, 0/8 pushes):
+#   1. Disable body_pose_tracking distraction + conflict-relax (keep full stand weights).
+#   2. Add head_ground_contact sensor + head_tripod_contact & near-standing head penalties,
+#      reduce ungated pose_stand_legs (2.0 -> 0.5), add potential-based upright_progress
+#      and level_head_standing_reward (zero-command head_pose).
+#   3. Expose all 4 ground directions from step 0 while exploration is fresh, delay
+#      action_rate_l2 ramp (-0.05 -> -0.60 at iter 3500), halve body_ang_vel (-0.025),
+#      ramp pushes up to ±0.80 m/s, and enable bilateral symmetry mirror loss.
+ALLDIR_GROUND_STATE_STAGES = [
+    {
+        "step": 0,
+        "params": {
+            "standing_prob": 0.30, "sitting_prob": 0.20, "prone_prob": 0.50,
+            "face_down_prob": 0.40, "side_prob": 0.35,
+            "so3_prob": 0.0, "joint_random_prob": 0.0, "joint_range_frac": 0.50,
+            "sitting_joint_noise_std": 0.08, "standing_joint_noise_std": 0.04,
+            "sitting_tilt_max": math.radians(5),
+        },
+    },
+    {
+        "step": 1000 * 24,
+        "params": {
+            "standing_prob": 0.20, "sitting_prob": 0.15, "prone_prob": 0.65,
+            "face_down_prob": 0.35, "side_prob": 0.35,
+            "so3_prob": 0.20, "joint_random_prob": 0.20, "joint_range_frac": 0.70,
+            "sitting_joint_noise_std": 0.10, "standing_joint_noise_std": 0.06,
+            "sitting_tilt_max": math.radians(8),
+        },
+    },
+    {
+        "step": 2500 * 24,
+        "params": {
+            "standing_prob": 0.15, "sitting_prob": 0.10, "prone_prob": 0.75,
+            "face_down_prob": 0.34, "side_prob": 0.33,
+            "so3_prob": 0.50, "joint_random_prob": 0.45, "joint_range_frac": 0.85,
+            "sitting_joint_noise_std": 0.12, "standing_joint_noise_std": 0.08,
+            "sitting_tilt_max": math.radians(10),
+        },
+    },
+    {
+        "step": 3500 * 24,
+        "params": {
+            "standing_prob": 0.15, "sitting_prob": 0.10, "prone_prob": 0.75,
+            "face_down_prob": 0.34, "side_prob": 0.33,
+            "so3_prob": 0.70, "joint_random_prob": 0.60, "joint_range_frac": 0.95,
+            "sitting_joint_noise_std": 0.14, "standing_joint_noise_std": 0.10,
+            "sitting_tilt_max": math.radians(12),
+        },
+    },
+]
+
+
+def make_microduck_standup_alldir_env_cfg(
+    play: bool = False,
+    rough: bool = False,
+) -> ManagerBasedRlEnvCfg:
+    """Scheme C v2: single-network all-direction stand-up without tripod local optima."""
+    cfg = make_microduck_standup_env_cfg(play=play, rough=rough)
+    cfg.episode_length_s = 10.0
+
+    # 1. Remove body-pose & wide head-pose distractions; preserve 61D obs contract with
+    #    tiny alive noise + explicit exact-zero sampling for deployment idle parity.
+    cfg.rewards.pop("body_pose_tracking", None)
+    for cur_name in (
+        "body_pose_tracking_weight",
+        "body_pose_range",
+        "height_stand_sharp_weight",
+        "upright_sharp_weight",
+        "standing_composite_weight",
+        "head_pose_range",
+    ):
+        cfg.curriculum.pop(cur_name, None)
+
+    cfg.commands["head_pose"] = microduck_mdp.UniformPoseCommandCfg(
+        resampling_time_range=HEAD_POSE_CMD_RESAMPLE_S,
+        zero_command_prob=0.50,
+        ranges=(
+            (-0.05, 0.05),
+            (-0.05, 0.05),
+            (-0.07, 0.07),
+            (-0.015, 0.015),
+        ),
+    )
+    if "body_pose" in cfg.commands:
+        cfg.commands["body_pose"].zero_command_prob = 0.50
+
+    # 2. Add head_ground_contact sensor + tripod-breaker & level-standing rewards.
+    head_bodies = ("neck", "neck_pitch", "yaw_roll_motion", "jaw_soft")
+    head_ground_cfg = ContactSensorCfg(
+        name="head_ground_contact",
+        primary=ContactMatch(
+            mode="body",
+            pattern=rf"^({'|'.join(head_bodies)})$",
+            entity="robot",
+        ),
+        secondary=ContactMatch(mode="body", pattern="terrain"),
+        fields=("found",),
+        reduce="none",
+        num_slots=1,
+    )
+    existing_sensors = {s.name for s in cfg.scene.sensors}
+    if "head_ground_contact" not in existing_sensors:
+        cfg.scene.sensors = tuple(cfg.scene.sensors) + (head_ground_cfg,)
+
+    # Cut ungated leg-pose free lunch in 63° tripod (standing_composite covers upright leg pose).
+    cfg.rewards["pose_stand_legs"].weight = 0.5
+    cfg.rewards["head_tripod_contact"] = RewardTermCfg(
+        func=microduck_mdp.head_tripod_contact_cost,
+        weight=-3.5,
+        params={
+            "head_sensor_name": "head_ground_contact",
+            "feet_sensor_name": "feet_ground_contact",
+            "max_tilt_deg": 75.0,
+            "asset_cfg": SceneEntityCfg("robot", body_names=("trunk_base",)),
+        },
+    )
+    cfg.rewards["head_near_standing_contact"] = RewardTermCfg(
+        func=microduck_mdp.head_ground_contact_near_standing,
+        weight=-2.0,
+        params={
+            "sensor_name": "head_ground_contact",
+            "height_low": 0.08,
+            "height_high": 0.10,
+            "tilt_full_deg": 20.0,
+            "tilt_zero_deg": 45.0,
+            "asset_cfg": SceneEntityCfg("robot", body_names=("trunk_base",)),
+        },
+    )
+    cfg.rewards["upright_progress"] = RewardTermCfg(
+        func=microduck_mdp.upright_progress,
+        weight=2.0,
+        params={"asset_cfg": SceneEntityCfg("robot", body_names=("trunk_base",))},
+    )
+    cfg.rewards["level_head_standing"] = RewardTermCfg(
+        func=microduck_mdp.level_head_standing_reward,
+        weight=1.0,
+        params={},
+    )
+
+    # 3. Unblock flip discovery: halve body_ang_vel, soften & delay action_rate_l2 ramp.
+    cfg.rewards["body_ang_vel"].weight = -0.025
+    cfg.rewards["action_rate_l2"].weight = -0.05
+    cfg.curriculum["action_rate_weight"].params["weight_stages"] = [
+        {"step": 0,         "weight": -0.05},
+        {"step": 1500 * 24, "weight": -0.15},
+        {"step": 2500 * 24, "weight": -0.35},
+        {"step": 3500 * 24, "weight": -0.60},
+    ]
+    cfg.curriculum["head_pose_bias_weight"].params["weight_stages"] = [
+        {"step": 0,         "weight": 0.0},
+        {"step": 2000 * 24, "weight": 0.5},
+        {"step": 3500 * 24, "weight": 1.5},
+    ]
+
+    # 4. All-direction ground reset curriculum (all 4 directions from step 0) + stronger pushes.
+    stage0 = deepcopy(ALLDIR_GROUND_STATE_STAGES[0]["params"])
+    cfg.events["set_ground_state"] = EventTermCfg(
+        func=microduck_mdp.set_random_v6_standup_state,
+        mode="reset",
+        params={
+            **stage0,
+            "prone_z_min": 0.05,
+            "prone_z_max": 0.09,
+            "joint_random_extra_z": 0.03,
+            "so3_extra_z": 0.03,
+            "sitting_z_min": 0.05,
+            "sitting_z_max": 0.08,
+            "standing_z_min": 0.11,
+            "standing_z_max": 0.12,
+            "sitting_joint_overrides": SITTING_JOINT_OVERRIDES,
+        },
+    )
+    cfg.curriculum["ground_state_mix"].params["param_stages"] = deepcopy(
+        ALLDIR_GROUND_STATE_STAGES
+    )
+    if "push_magnitude" in cfg.curriculum:
+        cfg.curriculum["push_magnitude"].params["push_stages"] = [
+            {"step": 0,         "velocity_range": {"x": (0.0, 0.0),    "y": (0.0, 0.0)}},
+            {"step": 1000 * 24, "velocity_range": {"x": (-0.25, 0.25), "y": (-0.25, 0.25)}},
+            {"step": 2000 * 24, "velocity_range": {"x": (-0.50, 0.50), "y": (-0.50, 0.50)}},
+            {"step": 3000 * 24, "velocity_range": {"x": (-0.80, 0.80), "y": (-0.80, 0.80)}},
+        ]
+
+    return cfg
+
+
 # ── RL runner config ──────────────────────────────────────────────────────────
 
 MicroduckStandUpRlCfg = RslRlOnPolicyRunnerCfg(
@@ -1883,3 +2070,10 @@ MicroduckV66StandUpRlCfg.run_name = "v6.6-StandUp"
 MicroduckV67StandUpRlCfg = deepcopy(MicroduckV66StandUpRlCfg)
 MicroduckV67StandUpRlCfg.experiment_name = "v6.7-StandUp"
 MicroduckV67StandUpRlCfg.run_name = "v6.7-StandUp"
+
+MicroduckStandUpAllDirRlCfg = deepcopy(MicroduckStandUpRlCfg)
+MicroduckStandUpAllDirRlCfg.experiment_name = "microduck_stand_alldir"
+MicroduckStandUpAllDirRlCfg.run_name = "microduck_stand_alldir"
+MicroduckStandUpAllDirRlCfg.algorithm.entropy_coef = 0.015
+MicroduckStandUpAllDirRlCfg.algorithm.symmetry_cfg = deepcopy(SYMMETRY_CFG)
+MicroduckStandUpAllDirRlCfg.max_iterations = 5_000
