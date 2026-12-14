@@ -995,3 +995,121 @@ MicroduckVelocitySymRlCfg.experiment_name = "microduck_velocity_sym"
 MicroduckVelocitySymRlCfg.run_name = "microduck_velocity_sym"
 MicroduckVelocitySymRlCfg.algorithm.symmetry_cfg = deepcopy(SYMMETRY_CFG)
 MicroduckVelocitySymRlCfg.max_iterations = 4_000
+
+
+def make_microduck_run_sym_env_cfg(
+    play: bool = False,
+    rough: bool = False,
+) -> ManagerBasedRlEnvCfg:
+    """Symmetric flat fast-running recipe warm-started from velocity-sym-v1.
+
+    Designed for realistic 25 cm / 10 cm-leg MicroDuck running (Fr ~0.5 at 0.70 m/s,
+    Fr ~1.0 at 1.00 m/s) without fall-recovery contamination:
+      1. Exact 61D Actor + 76D Critic parity with Mjlab-Velocity-Sym-Flat-MicroDuck
+         so velocity-sym-v1's model_3999.pt loads cleanly with MICRODUCK_WARM_START=1.
+      2. Collapses walk-bootstrap curricula (standing_envs, CoM DR, head range) to
+         mature stages so standing/walking does not drift on warm-start iter 0.
+      3. Asymmetric forward-speed curriculum: (-0.30, +0.55) -> +0.80 -> +1.05 m/s
+         with episode-open stand->walk->run acceleration ramp (training only).
+      4. Unblocks running stride mechanics: wider std_running sagittal leg swing,
+         softer action_rate_l2 (-0.25 -> -0.45), faster-cadence air_time [0.08, 0.28] s,
+         3 cm foot swing clearance, and slight forward-lean upright tolerance.
+      5. Keeps fell_over termination (70°) and ramps push_robot ±0.30 -> ±0.40 m/s
+         for stumble resistance (full falls hand off to standup-alldir-v3 at runtime).
+    """
+    cfg = make_microduck_velocity_sym_env_cfg(play=play, rough=rough)
+
+    # 1. Running gait stride & tracking tuning
+    cfg.rewards["track_linear_velocity"].weight = 3.5
+    cfg.rewards["track_linear_velocity"].params["std"] = math.sqrt(0.08)
+    cfg.rewards["upright"].weight = 1.5
+    cfg.rewards["upright"].params["std"] = math.sqrt(0.08)
+
+    cfg.rewards["pose"].params["std_running"] = {
+        r".*hip_yaw.*": 0.35,
+        r".*hip_roll.*": 0.06,
+        r".*hip_pitch.*": 0.65,
+        r".*knee.*": 0.65,
+        r".*ankle.*": 0.40,
+    }
+    cfg.rewards["air_time"].params["threshold_min"] = 0.08
+    cfg.rewards["air_time"].params["threshold_max"] = 0.28
+    cfg.rewards["foot_clearance"].params["target_height"] = 0.03
+    cfg.rewards["foot_swing_height"].params["target_height"] = 0.03
+
+    cfg.rewards["action_rate_l2"].weight = -0.25
+    cfg.curriculum["action_rate_weight"].params["weight_stages"] = [
+        {"step": 0,                         "weight": -0.25},
+        {"step": 1000 * NUM_STEPS_PER_ENV,  "weight": -0.35},
+        {"step": 2000 * NUM_STEPS_PER_ENV,  "weight": -0.45},
+    ]
+
+    # 2. Collapse inherited walk curricula to mature values (warm-start parity)
+    cfg.commands["twist"].rel_standing_envs = 0.15
+    cfg.curriculum["standing_envs"].params["standing_stages"] = [
+        {"step": 0,                        "rel_standing_envs": 0.15},
+        {"step": 1500 * NUM_STEPS_PER_ENV, "rel_standing_envs": 0.20},
+    ]
+    if "com_range" in cfg.curriculum:
+        cfg.curriculum["com_range"].params["range_stages"] = [
+            {"step": 0,                        "range": 0.010},
+            {"step": 1000 * NUM_STEPS_PER_ENV, "range": 0.015},
+        ]
+    if "head_com_range" in cfg.curriculum:
+        cfg.curriculum["head_com_range"].params["range_stages"] = [
+            {"step": 0,                        "range": 0.008},
+            {"step": 1000 * NUM_STEPS_PER_ENV, "range": 0.010},
+        ]
+    cfg.curriculum["head_pose_range"].params["range_stages"] = [
+        {"step": 0,                        "ranges": ((-0.40, 0.40), (-0.40, 0.40), (-0.50, 0.50), (-0.12, 0.12))},
+        {"step": 1000 * NUM_STEPS_PER_ENV, "ranges": ((-1.10, 1.10), (-1.10, 1.10), (-1.40, 1.40), (-0.31, 0.31))},
+    ]
+    cfg.rewards["head_pose_bias"].weight = 1.0
+    cfg.curriculum["head_pose_bias_weight"].params["weight_stages"] = [
+        {"step": 0,                        "weight": 1.0},
+        {"step": 1500 * NUM_STEPS_PER_ENV, "weight": 2.0},
+    ]
+
+    # 3. Staged asymmetric forward speed curriculum + smooth episode-open ramp
+    cfg.commands["twist"].ranges.lin_vel_x = (-0.30, 0.55)
+    if not play:
+        tw = cfg.commands["twist"]
+        cfg.commands["twist"] = microduck_mdp.RampVelocityCommandCfg(
+            **vars(tw),
+            stand_s=0.5,
+            slow_ramp_end_s=1.5,
+            full_ramp_end_s=2.5,
+            slow_frac=0.4,
+        )
+        cfg.curriculum["velocity_x_range"] = CurriculumTermCfg(
+            func=microduck_mdp.velocity_x_range_curriculum,
+            params={
+                "command_name": "twist",
+                "x_stages": [
+                    {"step": 0,                        "lin_vel_x": (-0.30, 0.55)},
+                    {"step": 800 * NUM_STEPS_PER_ENV,  "lin_vel_x": (-0.30, 0.80)},
+                    {"step": 1600 * NUM_STEPS_PER_ENV, "lin_vel_x": (-0.30, 1.05)},
+                ],
+            },
+        )
+        if "push_robot" in cfg.events:
+            cfg.curriculum["push_magnitude"] = CurriculumTermCfg(
+                func=microduck_mdp.push_curriculum,
+                params={
+                    "event_name": "push_robot",
+                    "push_stages": [
+                        {"step": 0,                        "velocity_range": {"x": (-0.30, 0.30), "y": (-0.30, 0.30)}},
+                        {"step": 1200 * NUM_STEPS_PER_ENV, "velocity_range": {"x": (-0.40, 0.40), "y": (-0.40, 0.40)}},
+                    ],
+                },
+            )
+    else:
+        cfg.commands["twist"].ranges.lin_vel_x = (-0.30, 1.05)
+
+    return cfg
+
+
+MicroduckRunSymRlCfg = deepcopy(MicroduckVelocitySymRlCfg)
+MicroduckRunSymRlCfg.experiment_name = "microduck_run_sym"
+MicroduckRunSymRlCfg.run_name = "microduck_run_sym"
+MicroduckRunSymRlCfg.max_iterations = 3_000

@@ -125,6 +125,8 @@ print("[mdp] Patch 4 active: ONNX export filters passive_* joints")
 # normalizers and optimizer are kept). Forwarded into HF Jobs by hf_jobs.py.
 WARM_START_ENV = "MICRODUCK_WARM_START"
 ACTOR_ONLY_WARM_START_ENV = "MICRODUCK_ACTOR_ONLY_WARM_START"
+WARM_START_RESET_OPT_ENV = "MICRODUCK_WARM_START_RESET_OPTIMIZER"
+WARM_START_STD_ENV = "MICRODUCK_WARM_START_STD"
 
 try:
     from mjlab.rl.runner import MjlabOnPolicyRunner as _MjlabRunner  # noqa: E402
@@ -133,6 +135,7 @@ try:
 
     def _load_with_warm_start(self, path, *args, **kwargs):
         actor_only = os.environ.get(ACTOR_ONLY_WARM_START_ENV, "") not in ("", "0")
+        reset_opt = os.environ.get(WARM_START_RESET_OPT_ENV, "") not in ("", "0")
         if actor_only and not args and kwargs.get("load_cfg") is None:
             # Cross-task critics may have different privileged observation shapes.
             # Keep the compatible actor/normalizer; reset critic, optimizer and iteration.
@@ -144,6 +147,15 @@ try:
                 "rnd": False,
             }
             print("[mdp] Patch 5: ACTOR-ONLY warm start (critic/optimizer reset)")
+        elif reset_opt and not args and kwargs.get("load_cfg") is None:
+            kwargs["load_cfg"] = {
+                "actor": True,
+                "critic": True,
+                "optimizer": False,
+                "iteration": False,
+                "rnd": False,
+            }
+            print("[mdp] Patch 5: WARM START with fresh optimizer (actor+critic kept)")
         infos = _orig_runner_load(self, path, *args, **kwargs)
         if os.environ.get(WARM_START_ENV, "") not in ("", "0"):
             restored = self.env.unwrapped.common_step_counter
@@ -151,8 +163,20 @@ try:
             self.current_learning_iteration = 0
             print(
                 f"[mdp] Patch 5: WARM START from {path} — common_step_counter "
-                f"{restored} → 0, iteration → 0 (curricula restart; weights/normalizer/optimizer kept)"
+                f"{restored} → 0, iteration → 0 (curricula restart; weights/normalizer kept)"
             )
+            std_floor_raw = os.environ.get(WARM_START_STD_ENV, "").strip()
+            if std_floor_raw:
+                std_floor = float(std_floor_raw)
+                dist = getattr(getattr(self.alg, "actor", None), "distribution", None)
+                if dist is not None and hasattr(dist, "std_param"):
+                    with torch.no_grad():
+                        dist.std_param.clamp_(min=std_floor)
+                    print(f"[mdp] Patch 5: clamped actor std_param >= {std_floor:.3f}")
+                elif dist is not None and hasattr(dist, "log_std_param"):
+                    with torch.no_grad():
+                        dist.log_std_param.clamp_(min=math.log(std_floor))
+                    print(f"[mdp] Patch 5: clamped actor log_std_param >= log({std_floor:.3f})")
         return infos
 
     _MjlabRunner.load = _load_with_warm_start
