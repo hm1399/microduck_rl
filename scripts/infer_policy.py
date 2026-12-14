@@ -1316,6 +1316,14 @@ def main():
                              "the commanded walk once upright (<15° for 0.5s).")
     parser.add_argument("--max-ang-vel-z", type=float, default=None,
                         help="Override max yaw rate command [rad/s] for A/E keys.")
+    parser.add_argument("--step-hold", action="store_true",
+                        help="Momentary locomotion keys: single tap walks 1 step (~0.56s) and auto-stops; "
+                             "long press walks continuously until release; binds dedicated turning keys "
+                             "(A/D or E sharp front turn, Z/C gentle front turn, 1/2 reverse turn, 3/4 spin).")
+    parser.add_argument("--step-tap-s", type=float, default=0.56,
+                        help="Single-tap step duration in seconds when --step-hold is enabled (default: 0.56s).")
+    parser.add_argument("--step-repeat-hold-s", type=float, default=0.18,
+                        help="Hold expiration window after key repeat in seconds (default: 0.18s).")
     parser.add_argument("--no-bam", action="store_true",
                         help="Use the XML MuJoCo position actuators instead of the BAM M6 "
                              "voltage/friction model the policies are trained against.")
@@ -1692,10 +1700,78 @@ def main():
     # shortcuts. `key` is a symbolic name: "up"/"down"/"left"/"right", " ", or
     # a lowercase letter.
     quit_requested = False
+    step_hold_deadline = None
+    step_hold_key = None
+
+    def clear_step_hold():
+        nonlocal step_hold_deadline, step_hold_key
+        step_hold_deadline = None
+        step_hold_key = None
+
+    def trigger_step_hold(move_id: str, vx: float, vy: float, wz: float):
+        nonlocal step_hold_deadline, step_hold_key
+        now = time.monotonic()
+        if step_hold_key == move_id and step_hold_deadline is not None and now < step_hold_deadline:
+            # Long-press repeat: slide deadline forward without re-printing every 30ms.
+            step_hold_deadline = max(step_hold_deadline, now + args.step_repeat_hold_s)
+        else:
+            policy.set_vel_cmd(vx, vy, wz)
+            step_hold_deadline = now + args.step_tap_s
+        step_hold_key = move_id
+
+    def expire_step_hold_after_timeout():
+        nonlocal step_hold_deadline, step_hold_key
+        if not args.step_hold or step_hold_deadline is None:
+            return
+        if time.monotonic() >= step_hold_deadline:
+            step_hold_deadline = None
+            step_hold_key = None
+            if not policy.head_mode and not policy.body_pose_mode and np.any(policy.vel_cmd):
+                policy.set_vel_cmd(0.0, 0.0, 0.0)
 
     def handle_key(key):
         nonlocal policy_enabled, quit_requested
         try:
+            if args.step_hold and not policy.head_mode and not policy.body_pose_mode and not args.roller:
+                bwd_x = max(policy.vel_min_x, -0.25)
+                turn_fwd_x = min(policy.vel_max_x, 0.30)
+                if key == "up":
+                    trigger_step_hold("up", policy.vel_max_x, 0.0, 0.0)
+                    return
+                if key == "down":
+                    trigger_step_hold("down", bwd_x, 0.0, 0.0)
+                    return
+                if key == "left":
+                    trigger_step_hold("left", 0.0, policy.vel_max_y, 0.0)
+                    return
+                if key == "right":
+                    trigger_step_hold("right", 0.0, policy.vel_min_y, 0.0)
+                    return
+                if key == "a":
+                    trigger_step_hold("turn_fl_sharp", turn_fwd_x, 0.0, policy.vel_max_ang)
+                    return
+                if key in ("d", "e"):
+                    trigger_step_hold("turn_fr_sharp", turn_fwd_x, 0.0, -policy.vel_max_ang)
+                    return
+                if key == "z":
+                    trigger_step_hold("turn_fl_gentle", policy.vel_max_x, 0.0, 0.5 * policy.vel_max_ang)
+                    return
+                if key == "c":
+                    trigger_step_hold("turn_fr_gentle", policy.vel_max_x, 0.0, -0.5 * policy.vel_max_ang)
+                    return
+                if key == "1":
+                    trigger_step_hold("turn_bl", -0.22, 0.0, 0.85 * policy.vel_max_ang)
+                    return
+                if key == "2":
+                    trigger_step_hold("turn_br", -0.22, 0.0, -0.85 * policy.vel_max_ang)
+                    return
+                if key == "3":
+                    trigger_step_hold("spin_l", 0.0, 0.0, policy.vel_max_ang)
+                    return
+                if key == "4":
+                    trigger_step_hold("spin_r", 0.0, 0.0, -policy.vel_max_ang)
+                    return
+
             if key == "up":
                 if policy.head_mode:
                     policy.head_offset[1] = np.clip(policy.head_offset[1] + policy.head_step, -policy.head_max, policy.head_max)
@@ -1748,6 +1824,7 @@ def main():
                     policy._update_command()
                     print("Body pose cmd reset to zero")
                 else:
+                    clear_step_hold()
                     policy.set_vel_cmd(0.0, 0.0, 0.0)
             elif key == "t":
                 # Toggle policy inference on/off. When OFF the controller stops
@@ -1765,6 +1842,7 @@ def main():
                 if policy.behavior_sessions.get("roulade") is not None:
                     policy.trigger_behavior("roulade")
                 else:
+                    clear_step_hold()
                     reset_simulation()
             elif key == "q":
                 quit_requested = True
@@ -1875,6 +1953,7 @@ def main():
 
                 for key in term.get_keys():
                     handle_key(key)
+                expire_step_hold_after_timeout()
                 if remote_input is not None:
                     for command_type, payload in remote_input.get_commands():
                         handle_remote(command_type, payload)
