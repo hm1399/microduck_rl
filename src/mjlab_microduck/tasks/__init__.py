@@ -25,7 +25,9 @@ class MicroduckOnPolicyRunner(VelocityOnPolicyRunner):
 
 from .microduck_velocity_env_cfg import (
     make_microduck_velocity_env_cfg,
+    make_microduck_velocity_sym_env_cfg,
     MicroduckRlCfg,
+    MicroduckVelocitySymRlCfg,
 )
 from .microduck_stand_env_cfg import (
     make_microduck_v4_stand_env_cfg,
@@ -133,6 +135,14 @@ register_mjlab_task(
     env_cfg=make_microduck_velocity_env_cfg(rough=True),
     play_env_cfg=make_microduck_velocity_env_cfg(play=True, rough=True),
     rl_cfg=MicroduckRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-Velocity-Sym-Flat-MicroDuck",
+    env_cfg=make_microduck_velocity_sym_env_cfg(),
+    play_env_cfg=make_microduck_velocity_sym_env_cfg(play=True),
+    rl_cfg=MicroduckVelocitySymRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

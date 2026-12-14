@@ -909,6 +909,48 @@ def make_microduck_velocity_env_cfg(
     return cfg
 
 
+def make_microduck_velocity_sym_env_cfg(
+    play: bool = False,
+    rough: bool = False,
+) -> ManagerBasedRlEnvCfg:
+    """Symmetric all-direction flat walking recipe without low-speed standing dead zone.
+
+    Fixes two measured regressions on stock Mjlab-Velocity-Flat-MicroDuck
+    (alpha_walking / velocity-v1):
+      1. Bilateral symmetry mirror loss (SYMMETRY_CFG in MicroduckVelocitySymRlCfg)
+         eliminates the 21-62 cm lateral yaw drift on straight-forward commands.
+      2. Tightens linear velocity tracking (weight 2.0 -> 3.0, std sqrt(0.1) ->
+         sqrt(0.05)) and stretches action_rate_l2 / head_pose_bias schedules so
+         0.15-0.30 m/s commands step cleanly instead of parking in HOME pose.
+      3. Adds explicit zero_command_prob on head_pose (0.25) and body_pose (0.50)
+         for deployment idle parity while preserving the exact 61D actor / 76D
+         critic contract for downstream VelStand distillation.
+    """
+    cfg = make_microduck_velocity_env_cfg(play=play, rough=rough)
+
+    cfg.rewards["track_linear_velocity"].weight = 3.0
+    cfg.rewards["track_linear_velocity"].params["std"] = math.sqrt(0.05)
+
+    cfg.commands["head_pose"].zero_command_prob = 0.25
+    cfg.commands["body_pose"].zero_command_prob = 0.50
+
+    cfg.curriculum["action_rate_weight"].params["weight_stages"] = [
+        {"step": 0,                         "weight": -0.10},
+        {"step": 750 * NUM_STEPS_PER_ENV,   "weight": -0.20},
+        {"step": 1500 * NUM_STEPS_PER_ENV,  "weight": -0.35},
+        {"step": 2250 * NUM_STEPS_PER_ENV,  "weight": -0.55},
+        {"step": 3000 * NUM_STEPS_PER_ENV,  "weight": -0.75},
+    ]
+    cfg.curriculum["head_pose_bias_weight"].params["weight_stages"] = [
+        {"step": 0,                         "weight": 0.0},
+        {"step": 1000 * NUM_STEPS_PER_ENV,  "weight": 1.0},
+        {"step": 1750 * NUM_STEPS_PER_ENV,  "weight": 2.0},
+        {"step": 2500 * NUM_STEPS_PER_ENV,  "weight": 3.0},
+    ]
+
+    return cfg
+
+
 MicroduckRlCfg = RslRlOnPolicyRunnerCfg(
     actor=RslRlModelCfg(
         hidden_dims=(512, 256, 128),
@@ -947,3 +989,9 @@ MicroduckRlCfg = RslRlOnPolicyRunnerCfg(
     num_steps_per_env=24,
     max_iterations=50_000,
 )
+
+MicroduckVelocitySymRlCfg = deepcopy(MicroduckRlCfg)
+MicroduckVelocitySymRlCfg.experiment_name = "microduck_velocity_sym"
+MicroduckVelocitySymRlCfg.run_name = "microduck_velocity_sym"
+MicroduckVelocitySymRlCfg.algorithm.symmetry_cfg = deepcopy(SYMMETRY_CFG)
+MicroduckVelocitySymRlCfg.max_iterations = 4_000
