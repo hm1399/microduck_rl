@@ -259,7 +259,7 @@ class RemoteControlInput:
                 if not all(np.isfinite(value) for value in velocity):
                     continue
                 self._queue.put((command_type, velocity))
-            elif command_type in {"reset", "quit"}:
+            elif command_type in {"reset", "quit", "push"}:
                 self._queue.put((command_type, None))
 
     def get_commands(self):
@@ -1671,17 +1671,23 @@ def main():
         nonlocal quit_requested, remote_last_command_at, remote_zero_sent
         if command_type == "velocity":
             lin_vel_x, lin_vel_y, ang_vel_z = payload
-            policy.set_vel_cmd(
+            clipped = np.array([
                 np.clip(lin_vel_x, policy.vel_min_x, policy.vel_max_x),
                 np.clip(lin_vel_y, policy.vel_min_y, policy.vel_max_y),
                 np.clip(ang_vel_z, -policy.vel_max_ang, policy.vel_max_ang),
-            )
+            ], dtype=np.float32)
+            clear_step_hold()
+            if not np.allclose(policy.vel_cmd, clipped, atol=1e-4):
+                policy.set_vel_cmd(float(clipped[0]), float(clipped[1]), float(clipped[2]))
             remote_last_command_at = time.monotonic()
-            remote_zero_sent = False
+            remote_zero_sent = not bool(np.any(clipped))
+        elif command_type == "push":
+            random_push()
         elif command_type == "reset":
+            clear_step_hold()
             reset_simulation()
             remote_last_command_at = time.monotonic()
-            remote_zero_sent = False
+            remote_zero_sent = True
         elif command_type == "quit":
             quit_requested = True
 
@@ -1702,6 +1708,8 @@ def main():
     quit_requested = False
     step_hold_deadline = None
     step_hold_key = None
+    last_arrow_at = {"up": 0.0, "down": 0.0, "left": 0.0, "right": 0.0}
+    last_side_tap_at = {"left": 0.0, "right": 0.0}
 
     def clear_step_hold():
         nonlocal step_hold_deadline, step_hold_key
@@ -1734,19 +1742,51 @@ def main():
         try:
             if args.step_hold and not policy.head_mode and not policy.body_pose_mode and not args.roller:
                 bwd_x = max(policy.vel_min_x, -0.25)
-                turn_fwd_x = min(policy.vel_max_x, 0.30)
-                if key == "up":
-                    trigger_step_hold("up", policy.vel_max_x, 0.0, 0.0)
-                    return
-                if key == "down":
-                    trigger_step_hold("down", bwd_x, 0.0, 0.0)
-                    return
-                if key == "left":
-                    trigger_step_hold("left", 0.0, policy.vel_max_y, 0.0)
-                    return
-                if key == "right":
-                    trigger_step_hold("right", 0.0, policy.vel_min_y, 0.0)
-                    return
+                turn_fwd_x = min(policy.vel_max_x, 0.32)
+                now_k = time.monotonic()
+                chord_win = 0.42
+                if key in ("up", "down", "left", "right"):
+                    prev_same_gap = now_k - last_arrow_at[key]
+                    last_arrow_at[key] = now_k
+                    up_active = (now_k - last_arrow_at["up"]) < chord_win
+                    dn_active = (now_k - last_arrow_at["down"]) < chord_win
+                    lt_active = (now_k - last_arrow_at["left"]) < chord_win
+                    rt_active = (now_k - last_arrow_at["right"]) < chord_win
+                    if key in ("left", "right") and not up_active and not dn_active:
+                        # Double-tap Left/Right (not an OS 30ms hold repeat) => spin in place!
+                        if 0.07 < prev_same_gap < 0.38 or step_hold_key == f"spin_{key}":
+                            sgn = 1.0 if key == "left" else -1.0
+                            trigger_step_hold(f"spin_{key}", 0.17, 0.0, sgn * policy.vel_max_ang)
+                            return
+                        last_side_tap_at[key] = now_k
+                    if up_active and dn_active and (lt_active or rt_active):
+                        sgn = 1.0 if lt_active else -1.0
+                        trigger_step_hold(f"spin_{'left' if sgn > 0 else 'right'}", 0.17, 0.0, sgn * policy.vel_max_ang)
+                        return
+                    if up_active and lt_active and not dn_active:
+                        trigger_step_hold("turn_fl", turn_fwd_x, 0.0, 0.85 * policy.vel_max_ang)
+                        return
+                    if up_active and rt_active and not dn_active:
+                        trigger_step_hold("turn_fr", turn_fwd_x, 0.0, -0.85 * policy.vel_max_ang)
+                        return
+                    if dn_active and lt_active and not up_active:
+                        trigger_step_hold("turn_bl", -0.22, 0.0, 0.85 * policy.vel_max_ang)
+                        return
+                    if dn_active and rt_active and not up_active:
+                        trigger_step_hold("turn_br", -0.22, 0.0, -0.85 * policy.vel_max_ang)
+                        return
+                    if key == "up":
+                        trigger_step_hold("up", policy.vel_max_x, 0.0, 0.0)
+                        return
+                    if key == "down":
+                        trigger_step_hold("down", bwd_x, 0.0, 0.0)
+                        return
+                    if key == "left":
+                        trigger_step_hold("left", 0.0, policy.vel_max_y, 0.0)
+                        return
+                    if key == "right":
+                        trigger_step_hold("right", 0.0, policy.vel_min_y, 0.0)
+                        return
                 if key == "a":
                     trigger_step_hold("turn_fl_sharp", turn_fwd_x, 0.0, policy.vel_max_ang)
                     return
