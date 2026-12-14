@@ -1770,10 +1770,10 @@ def main():
                         trigger_step_hold("turn_fr", turn_fwd_x, 0.0, -0.85 * policy.vel_max_ang)
                         return
                     if dn_active and lt_active and not up_active:
-                        trigger_step_hold("turn_bl", -0.22, 0.0, 0.85 * policy.vel_max_ang)
+                        trigger_step_hold("turn_bl", -0.22, 0.0, -0.85 * policy.vel_max_ang)
                         return
                     if dn_active and rt_active and not up_active:
-                        trigger_step_hold("turn_br", -0.22, 0.0, -0.85 * policy.vel_max_ang)
+                        trigger_step_hold("turn_br", -0.22, 0.0, 0.85 * policy.vel_max_ang)
                         return
                     if key == "up":
                         trigger_step_hold("up", policy.vel_max_x, 0.0, 0.0)
@@ -1800,10 +1800,10 @@ def main():
                     trigger_step_hold("turn_fr_gentle", policy.vel_max_x, 0.0, -0.5 * policy.vel_max_ang)
                     return
                 if key == "1":
-                    trigger_step_hold("turn_bl", -0.22, 0.0, 0.85 * policy.vel_max_ang)
+                    trigger_step_hold("turn_bl", -0.22, 0.0, -0.85 * policy.vel_max_ang)
                     return
                 if key == "2":
-                    trigger_step_hold("turn_br", -0.22, 0.0, -0.85 * policy.vel_max_ang)
+                    trigger_step_hold("turn_br", -0.22, 0.0, 0.85 * policy.vel_max_ang)
                     return
                 if key == "3":
                     trigger_step_hold("spin_l", 0.0, 0.0, policy.vel_max_ang)
