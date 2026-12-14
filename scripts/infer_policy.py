@@ -281,7 +281,8 @@ class PolicyInference:
                  sitstand_onnx_path=None,
                  kick_left_onnx_path=None, kick_right_onnx_path=None,
                  roulade_onnx_path=None,
-                 kick_duration=3.0, roulade_duration=2.0):
+                 kick_duration=3.0, roulade_duration=2.0,
+                 auto_recover=False):
         self.bam_ctrl = bam_ctrl  # bam.mujoco.MujocoController (None = legacy position actuators)
         self.model = model
         self.data = data
@@ -290,6 +291,9 @@ class PolicyInference:
         self.delay_min_lag = delay_min_lag
         self.delay_max_lag = delay_max_lag
         self.switch_threshold = switch_threshold
+        self.auto_recover = auto_recover
+        self.recovering_from_fall = False
+        self._upright_streak = 0
         # When True: emit the unified 13D command vector and treat head_offset /
         # body_cmd as policy COMMANDS (no add to ctrl, no joint_pos correction).
         # When False: legacy behaviour (3D command, head_offset added to ctrl[5:9]).
@@ -587,6 +591,8 @@ class PolicyInference:
             return  # Don't switch during slope mode
         if self.behavior_mode is not None:
             return  # Don't switch during a kick/roulade
+        if self.recovering_from_fall:
+            return  # Stay on standing recovery policy until upright confirmation completes
 
         magnitude = float(np.linalg.norm(self.vel_cmd))
         new_policy = "standing" if magnitude <= self.switch_threshold else "walking"
@@ -595,6 +601,39 @@ class PolicyInference:
             self.ort_session = self.standing_session if new_policy == "standing" else self.walking_session
             print(f"Switched to {self.current_policy} policy (vel magnitude: {magnitude:.3f})")
             self._update_command()
+
+    def update_auto_recover(self):
+        """Auto-handoff to standing recovery policy on fall and back after upright confirmation."""
+        if not (self.auto_recover and self.walking_session and self.standing_session):
+            return
+        if self.ground_pick_mode or self.sit_mode or self.slope_mode or self.behavior_mode is not None:
+            return
+        adr = self._trunk_qpos_adr
+        z = float(self.data.qpos[adr + 2])
+        _, qx, qy, _ = [float(v) for v in self.data.qpos[adr + 3:adr + 7]]
+        cos_tilt = max(-1.0, min(1.0, 1.0 - 2.0 * (qx * qx + qy * qy)))
+        tilt_deg = math.degrees(math.acos(cos_tilt))
+
+        if not self.recovering_from_fall:
+            if tilt_deg > 40.0 or z < 0.085:
+                self.recovering_from_fall = True
+                self._upright_streak = 0
+                if self.current_policy != "standing":
+                    self.current_policy = "standing"
+                    self.ort_session = self.standing_session
+                    self._update_command()
+                print(f"[auto-recover] Fall detected (tilt={tilt_deg:.1f}°, z={z:.3f}m) -> standing recovery")
+        else:
+            if tilt_deg < 15.0 and z > 0.105:
+                self._upright_streak += 1
+                if self._upright_streak >= 25:  # 0.50 s @ 50 Hz
+                    self.recovering_from_fall = False
+                    self._upright_streak = 0
+                    self._update_policy_session()
+                    self._update_command()
+                    print(f"[auto-recover] Upright confirmed -> resumed [{self.current_policy}]")
+            else:
+                self._upright_streak = 0
 
     def set_vel_cmd(self, lin_vel_x=0.0, lin_vel_y=0.0, ang_vel_z=0.0):
         """Set velocity command (used for walking / policy switching)."""
@@ -1271,6 +1310,12 @@ def main():
                         help="Use the unified 13D command obs layout (twist+head_pose+body_pose). "
                              "Required for policies trained with the new pose-command-tracking setup. "
                              "Old policies (51D obs, head_offset added to ctrl) need this flag OFF.")
+    parser.add_argument("--auto-recover", action="store_true",
+                        help="When both --walking and --standing are loaded, automatically switch to "
+                             "--standing if the robot topples (tilt > 40° or z < 0.085m) and resume "
+                             "the commanded walk once upright (<15° for 0.5s).")
+    parser.add_argument("--max-ang-vel-z", type=float, default=None,
+                        help="Override max yaw rate command [rad/s] for A/E keys.")
     parser.add_argument("--no-bam", action="store_true",
                         help="Use the XML MuJoCo position actuators instead of the BAM M6 "
                              "voltage/friction model the policies are trained against.")
@@ -1416,6 +1461,7 @@ def main():
         roulade_onnx_path=args.roulade,
         kick_duration=args.kick_duration,
         roulade_duration=args.roulade_duration,
+        auto_recover=args.auto_recover,
     )
     policy.set_vel_cmd(args.lin_vel_x, args.lin_vel_y, args.ang_vel_z)
 
@@ -1451,6 +1497,9 @@ def main():
         policy.vel_max_x = max_lin_vel_x
         policy.vel_min_x = -max_lin_vel_x
         print(f"Forward command range overridden: [{policy.vel_min_x:.2f}, {policy.vel_max_x:.2f}] m/s")
+    if args.max_ang_vel_z is not None:
+        policy.vel_max_ang = abs(args.max_ang_vel_z)
+        print(f"Yaw command range overridden: [-{policy.vel_max_ang:.2f}, +{policy.vel_max_ang:.2f}] rad/s")
 
     # Set initial position to default pose
     freejoint_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "trunk_base_freejoint")
@@ -1489,6 +1538,9 @@ def main():
         policy.behavior_time_left = 0.0
         policy.sit_mode = False
         policy.slope_mode = False
+        policy.recovering_from_fall = False
+        policy._upright_streak = 0
+        policy._update_policy_session()
         if policy.walking_session:
             policy.current_policy = "walking"
             policy.ort_session = policy.walking_session
@@ -1841,6 +1893,7 @@ def main():
 
                 policy.update_ground_pick_phase(actual_dt)
                 policy.update_behavior(actual_dt)
+                policy.update_auto_recover()
 
                 if policy_enabled:
                     action = policy.infer()
