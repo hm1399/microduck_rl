@@ -112,6 +112,16 @@ while Shift is held. Omit `run` or set it to false to walk. Zero velocity
 selects standing. Fall recovery takes priority until upright confirmation.
 The terminal arrow controls are unchanged.
 
+For Run-Sym v1 only, add `--level-run-head` at action scale 1 to compensate
+head pitch in CPU simulation. This option uses the neck and head joints and
+projected gravity at forward run commands of 0.40–0.50 m/s. It adjusts the
+head pitch command and the pitch action before recording action history.
+On release, zero twist takes effect immediately. The runner brakes for up
+to 35 control ticks before the standing policy takes over. Switching to walk
+selects the walker immediately with brief pitch support. Manual head control
+and recovery take priority. The exported ONNX and hardware runtime do not
+include this compensation.
+
 ### Backlash variants
 
 Every main task has a **Backlash** twin that trains on a model with ±1° of gear

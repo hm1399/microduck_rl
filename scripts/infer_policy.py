@@ -282,7 +282,8 @@ class PolicyInference:
                  kick_left_onnx_path=None, kick_right_onnx_path=None,
                  roulade_onnx_path=None,
                  kick_duration=3.0, roulade_duration=2.0,
-                 auto_recover=False, running_onnx_path=None):
+                 auto_recover=False, running_onnx_path=None,
+                 level_run_head=False):
         self.bam_ctrl = bam_ctrl  # bam.mujoco.MujocoController (None = legacy position actuators)
         self.model = model
         self.data = data
@@ -475,6 +476,15 @@ class PolicyInference:
         print(f"Default pose: {self.default_pose}")
         print(f"Action scale: {self.action_scale}")
 
+        # Opt-in CPU simulation aid calibrated for Run-Sym v1 at nominal scale.
+        self.level_run_head = level_run_head
+        self._head_exit_steps = 0
+        if level_run_head:
+            if self.running_session is None or action_scale != 1.0:
+                raise ValueError("--level-run-head requires --running and --action-scale 1")
+            self._neck_pitch_id = model.actuator("neck_pitch").id
+            self._head_pitch_id = model.actuator("head_pitch").id
+
         # Last action (for observation history)
         self.last_action = np.zeros(self.n_joints, dtype=np.float32)
 
@@ -606,9 +616,14 @@ class PolicyInference:
         new_policy = "standing" if magnitude <= self.switch_threshold else "walking"
         if new_policy == "walking" and self.run_requested and self.running_session:
             new_policy = "running"
+        # Immediately send zero twist, but let the runner brake before handing
+        # its folded neck to the standing policy. Recovery always preempts this.
+        if new_policy == "standing" and self._head_exit_steps:
+            new_policy = "braking"
         if new_policy != self.current_policy:
             self.current_policy = new_policy
-            self.ort_session = getattr(self, f"{new_policy}_session")
+            self.ort_session = (self.running_session if new_policy == "braking"
+                                else getattr(self, f"{new_policy}_session"))
             print(f"Switched to {self.current_policy} policy (vel magnitude: {magnitude:.3f})")
             self._update_command()
 
@@ -627,6 +642,7 @@ class PolicyInference:
         if not self.recovering_from_fall:
             if tilt_deg > 40.0 or z < 0.085:
                 self.recovering_from_fall = True
+                self._head_exit_steps = 0
                 self._upright_streak = 0
                 if self.current_policy != "standing":
                     self.current_policy = "standing"
@@ -967,13 +983,45 @@ class PolicyInference:
         else:
             print("Head mode: OFF")
 
+    def _run_head_correction(self):
+        """Bounded pitch compensation for the tested forward run and its turns."""
+        if not self.level_run_head or self.head_mode or np.any(self.head_offset):
+            self._head_exit_steps = 0
+            return None
+        if self.current_policy == "running" and 0.4 <= float(self.vel_cmd[0]) <= 0.5:
+            self._head_exit_steps = 35  # 0.70 s at 50 Hz
+        elif self._head_exit_steps and self.current_policy in ("braking", "walking"):
+            self._head_exit_steps -= 1
+        else:
+            self._head_exit_steps = 0
+            return None
+        joints = self.get_joint_pos_relative()
+        neck = joints[self._neck_pitch_id]
+        # Opposed hinge axes. Gravity X approximates trunk pitch at small tilt.
+        pitch = joints[self._head_pitch_id] - neck + self.get_projected_gravity()[0]
+        # The neck folds as the gait builds up. A constant lift overshoots at launch.
+        lift = min(0.8, -float(neck)) + 2.0 * float(pitch)
+        return float(np.clip(lift, -0.95, 0.95))
+
     def infer(self):
         """Run policy inference and return action."""
+        correction = self._run_head_correction()
         obs = self.get_observations()
+        if correction is not None:
+            # The command suffix starts with twist(3), neck_pitch, head_pitch.
+            obs[-self.command.size + 4] = -0.6 * correction
         obs_batch = obs.reshape(1, -1)
         session = self.ort_session
         action = session.run([session.get_outputs()[0].name], {session.get_inputs()[0].name: obs_batch})[0]
         action = action.squeeze(0).astype(np.float32)
+        if correction is not None:
+            # Preserve the corrected action in observation history. Only the head
+            # pitch servo receives a residual, in radians relative to HOME.
+            idx = self._head_pitch_id
+            action[idx] = np.clip(action[idx] - correction, -1.6, 1.1)
+        if self.current_policy == "braking" and not self._head_exit_steps:
+            self._update_policy_session()
+            self._update_command()
         self.last_action = action.copy()
         return action
 
@@ -1290,6 +1338,8 @@ def main():
         help="Path to walking/running motion policy ONNX file",
     )
     parser.add_argument("--running", help="Optional 61D running ONNX selected by the arrow pad's Shift key")
+    parser.add_argument("--level-run-head", action="store_true",
+                        help="Sim-only forward head compensation for Run-Sym v1 at 0.4-0.5 m/s")
     parser.add_argument("--run-speed", type=float, default=0.50, help="Maximum forward command for --running")
     parser.add_argument("--standing", "-s", type=str, default=None, help="Path to standing policy ONNX file")
     parser.add_argument("--ground-pick", type=str, default=None, help="Path to ground pick policy ONNX file (press G to activate)")
@@ -1469,6 +1519,7 @@ def main():
         bam_ctrl=bam_ctrl,
         walking_onnx_path=args.walking,
         running_onnx_path=args.running,
+        level_run_head=args.level_run_head,
         action_scale=args.action_scale,
         delay_min_lag=delay_min_lag,
         delay_max_lag=delay_max_lag,
@@ -1566,6 +1617,7 @@ def main():
         policy.recovering_from_fall = False
         policy._upright_streak = 0
         policy.run_requested = False
+        policy._head_exit_steps = 0
         if policy.walking_session:
             policy.current_policy = "walking"
             policy.ort_session = policy.walking_session
