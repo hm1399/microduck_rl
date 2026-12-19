@@ -5256,6 +5256,32 @@ class RampVelocityCommandCfg(VelocityCommandCommandOnlyCfg):
         return RampVelocityCommand(self, env)
 
 
+class LevelRunVelocityCommand(RampVelocityCommand):
+    """Rehearse the exact Shift commands alongside the inherited general mix."""
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        super()._resample_command(env_ids)
+        # Preserve explicit standing and spin samples. Work on the saved ramp
+        # target so the next update cannot overwrite the deployed commands.
+        draw = torch.rand(len(env_ids), device=self.device)
+        moving = ~self.is_standing_env[env_ids] & (self.vel_command_b[env_ids, :2].abs().sum(1) > 0)
+        straight = env_ids[moving & (draw < 0.50)]
+        turn = env_ids[moving & (draw >= 0.50) & (draw < 0.65)]
+        for ids, vx in ((straight, 0.50), (turn, 0.42)):
+            self.is_world_env[ids] = False
+            self.vel_command_b[ids, 0] = vx
+            self.vel_command_b[ids, 1:] = 0.0
+        sign = torch.randint(0, 2, (len(turn),), device=self.device) * 2 - 1
+        self.vel_command_b[turn, 2] = sign * 0.85
+        self._raw_vel_command_b[env_ids] = self.vel_command_b[env_ids]
+
+
+@_dataclass(kw_only=True)
+class LevelRunVelocityCommandCfg(RampVelocityCommandCfg):
+    def build(self, env: ManagerBasedRlEnv) -> "LevelRunVelocityCommand":
+        return LevelRunVelocityCommand(self, env)
+
+
 class RelativeHeadingVelocityCommand(VelocityCommandCommandOnly):
     """Velocity command where cmd[2] is the heading error in the robot's body frame.
 
@@ -6732,14 +6758,41 @@ def v63_session_timeout(env: ManagerBasedRlEnv, **params) -> torch.Tensor:
     return env._v63_session_timed_out
 
 
-def level_head_standing_reward(env: ManagerBasedRlEnv) -> torch.Tensor:
-    """World vertical along jaw_soft's HOME +X axis, rewarded only on valid standing frames."""
+def _head_up_cosine(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """Cosine of head tilt from HOME. Pure world yaw leaves the score unchanged."""
     asset = env.scene[_DEFAULT_ASSET_CFG.name]
     if not hasattr(env, "_level_head_body_id"):
         (env._level_head_body_id,), _ = asset.find_bodies("jaw_soft")
     w, x, y, z = asset.data.body_link_quat_w[:, env._level_head_body_id].unbind(-1)
-    up = (2 * (x*z - w*y)).clamp(-1., 1.)
+    return (2 * (x*z - w*y)).clamp(-1., 1.)
+
+
+def level_head_standing_reward(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """World vertical along jaw_soft's HOME +X axis, rewarded only on valid standing frames."""
+    up = _head_up_cosine(env)
     return torch.exp(-(1.-up) / (1.-math.cos(math.radians(8.)))) * _v62_standing_valid(env)
+
+
+def level_head_running_reward(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """Reward actual forward running with a level head when gaze is uncommanded."""
+    data = env.scene[_DEFAULT_ASSET_CFG.name].data
+    command = env.command_manager.get_command("twist")
+    neutral = (env.command_manager.get_command("head_pose") == 0).all(dim=1)
+    height = data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+    upright = (height > 0.09) & (-data.projected_gravity_b[:, 2] > math.cos(math.radians(30)))
+    # Level alone must never pay for parking. Fade in with actual forward
+    # progress and penalize speed mismatch in both directions.
+    vx = data.root_link_lin_vel_b[:, 0]
+    target = command[:, 0]
+    progress = ((vx - 0.20) / (target.clamp_min(0.40) - 0.20)).clamp(0., 1.)
+    tracking = torch.exp(-((vx - target) / 0.30).square())
+    # The wide component still distinguishes improvements at 55 degrees.
+    # The narrow one rewards precision without requiring a rigid head.
+    error = 1. - _head_up_cosine(env)
+    broad = torch.exp(-error / (1. - math.cos(math.radians(45))))
+    fine = torch.exp(-error / (1. - math.cos(math.radians(12))))
+    score = progress * tracking * (0.6 * broad + 0.4 * fine)
+    return torch.where(neutral & upright & (target >= 0.40), score.nan_to_num(), 0.)
 
 
 def head_ground_contact_near_standing(

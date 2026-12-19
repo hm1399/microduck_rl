@@ -1113,3 +1113,36 @@ MicroduckRunSymRlCfg = deepcopy(MicroduckVelocitySymRlCfg)
 MicroduckRunSymRlCfg.experiment_name = "microduck_run_sym"
 MicroduckRunSymRlCfg.run_name = "microduck_run_sym"
 MicroduckRunSymRlCfg.max_iterations = 3_000
+
+
+def make_microduck_run_level_env_cfg(
+    play: bool = False, rough: bool = False,
+) -> ManagerBasedRlEnvCfg:
+    """Warm-start Run-Sym v1 for the 0.50 m/s arrow pad without simulator aids."""
+    from .microduck_velstand_env_cfg import _collapse_curricula_to_final
+
+    cfg = make_microduck_run_sym_env_cfg(play=play, rough=rough)
+    cfg.curriculum.pop("velocity_x_range", None)
+    _collapse_curricula_to_final(cfg)
+    twist = cfg.commands["twist"]
+    twist.ranges.lin_vel_x = (-0.30, 0.50)
+    twist.rel_world_envs = 0.0
+    twist.rel_standing_envs = 0.20
+    if not play:
+        # Reach pad speed quickly, including inside the five-iteration smoke.
+        twist.stand_s = 0.10
+        twist.slow_ramp_end_s = 0.25
+        twist.full_ramp_end_s = 0.50
+        cfg.commands["twist"] = microduck_mdp.LevelRunVelocityCommandCfg(**vars(twist))
+    cfg.commands["head_pose"].zero_command_prob = 0.80
+    cfg.commands["body_pose"].zero_command_prob = 0.80
+    cfg.rewards["level_head_running"] = RewardTermCfg(
+        func=microduck_mdp.level_head_running_reward, weight=2.0,
+    )
+    return cfg
+
+
+MicroduckRunLevelRlCfg = deepcopy(MicroduckRunSymRlCfg)
+MicroduckRunLevelRlCfg.experiment_name = "microduck_run_level"
+MicroduckRunLevelRlCfg.run_name = "microduck_run_level"
+MicroduckRunLevelRlCfg.max_iterations = 1500

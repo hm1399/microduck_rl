@@ -27,6 +27,8 @@ from .microduck_velocity_env_cfg import (
     make_microduck_velocity_env_cfg,
     make_microduck_velocity_sym_env_cfg,
     make_microduck_run_sym_env_cfg,
+    make_microduck_run_level_env_cfg,
+    MicroduckRunLevelRlCfg,
     MicroduckRlCfg,
     MicroduckVelocitySymRlCfg,
     MicroduckRunSymRlCfg,
@@ -153,6 +155,14 @@ register_mjlab_task(
     env_cfg=make_microduck_run_sym_env_cfg(),
     play_env_cfg=make_microduck_run_sym_env_cfg(play=True),
     rl_cfg=MicroduckRunSymRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-Run-Level-Flat-MicroDuck",
+    env_cfg=make_microduck_run_level_env_cfg(),
+    play_env_cfg=make_microduck_run_level_env_cfg(play=True),
+    rl_cfg=MicroduckRunLevelRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
