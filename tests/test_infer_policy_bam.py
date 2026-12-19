@@ -95,3 +95,53 @@ def test_bam_step_loop_runs_with_live_friction(bam_sim):
     assert (np.abs(data.ctrl) <= limit + 1e-9).all()  # ctrl IS the motor torque
     assert (model.dof_frictionloss[dofs] > 0).all()  # BAM budget written every step
     assert np.allclose(model.dof_damping[dofs], bam_model.friction_viscous.value)
+
+
+def test_run_switch_and_recovery_priority(ip):
+    policy = ip.PolicyInference.__new__(ip.PolicyInference)
+    policy.walking_session = object()
+    policy.running_session = object()
+    policy.standing_session = object()
+    policy.current_policy = "standing"
+    policy.ort_session = policy.standing_session
+    policy.ground_pick_mode = policy.sit_mode = policy.slope_mode = False
+    policy.behavior_mode = None
+    policy.auto_recover = policy.new_cmd_obs = True
+    policy.recovering_from_fall = False
+    policy.head_offset = np.zeros(4)
+    policy.body_cmd = np.zeros(6)
+    policy.switch_threshold = 0.05
+    policy._trunk_qpos_adr = 0
+    policy.data = type("Data", (), {"qpos": np.array([0., 0., 0.06, 1., 0., 0., 0.])})()
+
+    policy.set_vel_cmd(0.3)
+    assert policy.ort_session is policy.walking_session
+    policy.set_vel_cmd(0.3, run=True)
+    assert policy.ort_session is policy.running_session
+    np.testing.assert_allclose(policy.command[:3], [0.3, 0, 0])
+    policy.update_auto_recover()
+    assert policy.ort_session is policy.standing_session
+    np.testing.assert_array_equal(policy.command[:3], np.zeros(3))
+    policy.set_vel_cmd(0.25)
+    assert policy.ort_session is policy.standing_session
+    policy.data.qpos[2] = 0.116
+    for _ in range(25):
+        policy.update_auto_recover()
+    assert policy.ort_session is policy.walking_session
+    policy.set_vel_cmd(0.5, run=True)
+    policy.set_vel_cmd(0)
+    assert policy.ort_session is policy.standing_session
+    assert not policy.run_requested
+
+
+def test_remote_run_flag_is_explicit_and_backwards_compatible(ip):
+    import socket
+
+    receiver = ip.RemoteControlInput("127.0.0.1", 0).start()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            for flag, expected in [(b'', False), (b',"run":true', True), (b',"run":"false"', False)]:
+                sender.sendto(b'{"type":"velocity","x":0.35' + flag + b'}', receiver._socket.getsockname())
+                assert receiver._queue.get(timeout=2) == ("velocity", (0.35, 0.0, 0.0, expected))
+    finally:
+        receiver.close()

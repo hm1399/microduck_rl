@@ -104,6 +104,14 @@ trained against (voltage control + load-dependent friction, via
 `bam.mujoco.MujocoController`); `--vin` / `--vin-drop-gain` / `--kp-fw` pin the
 training DR ranges to one value, `--no-bam` falls back to the XML PD actuators.
 
+For local simulation with an arrow pad, add `--running run.onnx --run-speed 0.50
+--control-port 8767 --auto-recover` to a session with `--walking`, `--standing`
+and `--new-cmd-obs`. Send the JSON velocity packet
+`{"type":"velocity","x":0.5,"y":0,"yaw":0,"run":true}` to the local UDP port
+while Shift is held. Omit `run` or set it to false to walk. Zero velocity
+selects standing. Fall recovery takes priority until upright confirmation.
+The terminal arrow controls are unchanged.
+
 ### Backlash variants
 
 Every main task has a **Backlash** twin that trains on a model with ±1° of gear

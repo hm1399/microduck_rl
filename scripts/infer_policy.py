@@ -258,7 +258,7 @@ class RemoteControlInput:
                     continue
                 if not all(np.isfinite(value) for value in velocity):
                     continue
-                self._queue.put((command_type, velocity))
+                self._queue.put((command_type, (*velocity, message.get("run") is True)))
             elif command_type in {"reset", "quit", "push"}:
                 self._queue.put((command_type, None))
 
@@ -282,7 +282,7 @@ class PolicyInference:
                  kick_left_onnx_path=None, kick_right_onnx_path=None,
                  roulade_onnx_path=None,
                  kick_duration=3.0, roulade_duration=2.0,
-                 auto_recover=False):
+                 auto_recover=False, running_onnx_path=None):
         self.bam_ctrl = bam_ctrl  # bam.mujoco.MujocoController (None = legacy position actuators)
         self.model = model
         self.data = data
@@ -318,6 +318,18 @@ class PolicyInference:
                     print(f"Found gait period in ONNX metadata: {self.default_gait_period_from_onnx:.4f}s")
             except Exception as e:
                 print(f"Could not read gait period from ONNX metadata: {e}")
+
+        self.run_requested = False
+        self.running_session = None
+        if running_onnx_path:
+            if not (walking_onnx_path and standing_onnx_path and new_cmd_obs):
+                raise ValueError("--running requires --walking, --standing and --new-cmd-obs")
+            print(f"Loading running policy from: {running_onnx_path}")
+            self.running_session = ort.InferenceSession(running_onnx_path)
+            for session in (self.walking_session, self.running_session):
+                if (session.get_inputs()[0].shape != [1, 61]
+                        or session.get_outputs()[0].shape != [1, 14]):
+                    raise ValueError("Walk/run switching requires [1, 61] -> [1, 14] policies")
 
         # Load standing policy
         self.standing_session = None
@@ -422,10 +434,6 @@ class PolicyInference:
             # sitstand-only: start standing (posture flag 0).
             self.current_policy = "sit"
             self.ort_session = self.sit_session
-
-        # Get input/output names from active session
-        self.input_name = self.ort_session.get_inputs()[0].name
-        self.output_name = self.ort_session.get_outputs()[0].name
 
         # Get sensor IDs and body IDs
         self.imu_ang_vel_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, "imu_ang_vel")
@@ -547,7 +555,7 @@ class PolicyInference:
                 return
             cmd = np.zeros(13, dtype=np.float32)
             # twist slot (or phase encoding for ground_pick — overwritten there)
-            if self.current_policy == "walking":
+            if self.current_policy in ("walking", "running"):
                 cmd[0:3] = self.vel_cmd
             elif self.current_policy == "sit" and self.is_sitstand:
                 # Sitstand posture flag: 1 = sit, 0 = stand. NOT zeros — the
@@ -580,7 +588,7 @@ class PolicyInference:
         # ground_pick: command is set directly by update_ground_pick_phase
 
     def _update_policy_session(self):
-        """Switch between walking and standing sessions based on vel_cmd magnitude."""
+        """Keep recovery and behaviors ahead of the requested locomotion mode."""
         if not (self.walking_session and self.standing_session):
             return  # Only one policy loaded, no switching
         if self.ground_pick_mode:
@@ -596,9 +604,11 @@ class PolicyInference:
 
         magnitude = float(np.linalg.norm(self.vel_cmd))
         new_policy = "standing" if magnitude <= self.switch_threshold else "walking"
+        if new_policy == "walking" and self.run_requested and self.running_session:
+            new_policy = "running"
         if new_policy != self.current_policy:
             self.current_policy = new_policy
-            self.ort_session = self.standing_session if new_policy == "standing" else self.walking_session
+            self.ort_session = getattr(self, f"{new_policy}_session")
             print(f"Switched to {self.current_policy} policy (vel magnitude: {magnitude:.3f})")
             self._update_command()
 
@@ -635,8 +645,9 @@ class PolicyInference:
             else:
                 self._upright_streak = 0
 
-    def set_vel_cmd(self, lin_vel_x=0.0, lin_vel_y=0.0, ang_vel_z=0.0):
+    def set_vel_cmd(self, lin_vel_x=0.0, lin_vel_y=0.0, ang_vel_z=0.0, *, run=False):
         """Set velocity command (used for walking / policy switching)."""
+        self.run_requested = run and self.running_session is not None
         self.vel_cmd = np.array([lin_vel_x, lin_vel_y, ang_vel_z], dtype=np.float32)
         self._update_policy_session()
         self._update_command()
@@ -960,7 +971,8 @@ class PolicyInference:
         """Run policy inference and return action."""
         obs = self.get_observations()
         obs_batch = obs.reshape(1, -1)
-        action = self.ort_session.run([self.output_name], {self.input_name: obs_batch})[0]
+        session = self.ort_session
+        action = session.run([session.get_outputs()[0].name], {session.get_inputs()[0].name: obs_batch})[0]
         action = action.squeeze(0).astype(np.float32)
         self.last_action = action.copy()
         return action
@@ -1277,6 +1289,8 @@ def main():
         "--walking", "--motion", dest="walking", type=str, default=None,
         help="Path to walking/running motion policy ONNX file",
     )
+    parser.add_argument("--running", help="Optional 61D running ONNX selected by the arrow pad's Shift key")
+    parser.add_argument("--run-speed", type=float, default=0.50, help="Maximum forward command for --running")
     parser.add_argument("--standing", "-s", type=str, default=None, help="Path to standing policy ONNX file")
     parser.add_argument("--ground-pick", type=str, default=None, help="Path to ground pick policy ONNX file (press G to activate)")
     parser.add_argument("--sit", type=str, default=None, help="Path to OLD one-way sitting policy ONNX file (press Y to sit, Y again switches back to standing/walking policy)")
@@ -1359,6 +1373,8 @@ def main():
                              "compare drift; combine with --odom-anchor-points to see each anchor.")
     args = parser.parse_args()
 
+    if args.running and not (0 < args.run_speed <= 1.05):
+        parser.error("--run-speed must be in (0, 1.05]")
     if not args.walking and not args.standing and not args.sitstand:
         parser.error("At least one of --walking, --standing or --sitstand must be provided")
     if args.sitstand and not args.new_cmd_obs:
@@ -1452,6 +1468,7 @@ def main():
         model, data,
         bam_ctrl=bam_ctrl,
         walking_onnx_path=args.walking,
+        running_onnx_path=args.running,
         action_scale=args.action_scale,
         delay_min_lag=delay_min_lag,
         delay_max_lag=delay_max_lag,
@@ -1548,7 +1565,7 @@ def main():
         policy.slope_mode = False
         policy.recovering_from_fall = False
         policy._upright_streak = 0
-        policy._update_policy_session()
+        policy.run_requested = False
         if policy.walking_session:
             policy.current_policy = "walking"
             policy.ort_session = policy.walking_session
@@ -1558,6 +1575,7 @@ def main():
         else:
             policy.current_policy = "sit"
             policy.ort_session = policy.sit_session
+        policy._update_policy_session()
         policy._update_command()
 
         if bam_ctrl is not None:
@@ -1670,15 +1688,16 @@ def main():
     def handle_remote(command_type, payload):
         nonlocal quit_requested, remote_last_command_at, remote_zero_sent
         if command_type == "velocity":
-            lin_vel_x, lin_vel_y, ang_vel_z = payload
+            lin_vel_x, lin_vel_y, ang_vel_z, run = payload
+            run = run and policy.running_session is not None
             clipped = np.array([
-                np.clip(lin_vel_x, policy.vel_min_x, policy.vel_max_x),
-                np.clip(lin_vel_y, policy.vel_min_y, policy.vel_max_y),
+                np.clip(lin_vel_x, -0.30, args.run_speed) if run else np.clip(lin_vel_x, policy.vel_min_x, policy.vel_max_x),
+                np.clip(lin_vel_y, -0.30, 0.30) if run else np.clip(lin_vel_y, policy.vel_min_y, policy.vel_max_y),
                 np.clip(ang_vel_z, -policy.vel_max_ang, policy.vel_max_ang),
             ], dtype=np.float32)
             clear_step_hold()
-            if not np.allclose(policy.vel_cmd, clipped, atol=1e-4):
-                policy.set_vel_cmd(float(clipped[0]), float(clipped[1]), float(clipped[2]))
+            if run != policy.run_requested or not np.allclose(policy.vel_cmd, clipped, atol=1e-4):
+                policy.set_vel_cmd(*clipped, run=run)
             remote_last_command_at = time.monotonic()
             remote_zero_sent = not bool(np.any(clipped))
         elif command_type == "push":
