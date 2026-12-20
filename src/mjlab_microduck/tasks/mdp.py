@@ -6773,7 +6773,9 @@ def level_head_standing_reward(env: ManagerBasedRlEnv) -> torch.Tensor:
     return torch.exp(-(1.-up) / (1.-math.cos(math.radians(8.)))) * _v62_standing_valid(env)
 
 
-def level_head_running_reward(env: ManagerBasedRlEnv) -> torch.Tensor:
+def level_head_running_reward(
+    env: ManagerBasedRlEnv, fine_width_deg: float = 12., fine_weight: float = 0.4,
+) -> torch.Tensor:
     """Reward actual forward running with a level head when gaze is uncommanded."""
     data = env.scene[_DEFAULT_ASSET_CFG.name].data
     command = env.command_manager.get_command("twist")
@@ -6790,9 +6792,26 @@ def level_head_running_reward(env: ManagerBasedRlEnv) -> torch.Tensor:
     # The narrow one rewards precision without requiring a rigid head.
     error = 1. - _head_up_cosine(env)
     broad = torch.exp(-error / (1. - math.cos(math.radians(45))))
-    fine = torch.exp(-error / (1. - math.cos(math.radians(12))))
-    score = progress * tracking * (0.6 * broad + 0.4 * fine)
+    fine = torch.exp(-error / (1. - math.cos(math.radians(fine_width_deg))))
+    score = progress * tracking * ((1. - fine_weight) * broad + fine_weight * fine)
     return torch.where(neutral & upright & (target >= 0.40), score.nan_to_num(), 0.)
+
+
+def straight_run_progress(env: ManagerBasedRlEnv, width_deg: float = 18.) -> torch.Tensor:
+    """Credit movement along the original heading only for straight running."""
+    data = env.scene[_DEFAULT_ASSET_CFG.name].data
+    term = env.command_manager.get_term("twist")
+    delta = data.heading_w - term.start_heading
+    vx, vy = data.root_link_lin_vel_b[:, :2].unbind(-1)
+    along = vx * delta.cos() - vy * delta.sin()
+    target = term.command[:, 0].clamp_min(0.4)
+    forward = ((along - 0.2) / (target - 0.2)).clamp(0., 1.)
+    aligned = torch.exp((delta.cos() - 1.) / (1. - math.cos(math.radians(width_deg))))
+    tracking = torch.exp(-((along - target) / 0.3).square())
+    height = data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+    upright = (height > 0.09) & (-data.projected_gravity_b[:, 2] > math.cos(math.radians(30)))
+    good = term.straight & upright & (vx > 0.2)
+    return torch.where(good, (aligned * forward * tracking).nan_to_num(), 0.)
 
 
 def head_ground_contact_near_standing(

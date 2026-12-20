@@ -82,6 +82,7 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | `Mjlab-BallKick-Flat-MicroDuck` | flat | Kick a 70 mm / 15 g ball forward (actor is ball-blind) |
 | `Mjlab-Roulade-Flat-MicroDuck` | flat | Forward roll over the head, land back on the feet |
 | `Mjlab-Run-Level-Flat-MicroDuck` | flat | Run-Sym v1 warm start, neutral-gaze world head leveling at 0.50 m/s and 0.42 m/s turns. Evaluate without `--level-run-head`. |
+| `Mjlab-Run-Handoff-Flat-MicroDuck` | groundcontact | Run-Level warm start. Half of resets sample single-support walking states. Reward level gaze and original-heading progress during straight runs. |
 | `Mjlab-Velocity-Flat-MicroDuck-Rollers` | flat | Roller-skate velocity tracking (passive wheels under the feet) |
 | `Mjlab-Velocity-Swizzle-MicroDuck` | flat | Classic symmetric swizzle skating |
 | `Mjlab-RollerCrouch-Flat-MicroDuck` | flat | Crouch while gliding on rollers |
@@ -122,6 +123,32 @@ to 35 control ticks before the standing policy takes over. Switching to walk
 selects the walker immediately with brief pitch support. Manual head control
 and recovery take priority. The exported ONNX and hardware runtime do not
 include this compensation.
+
+### Walking takeovers and skill checks
+
+On the GPU training VM, generate the walking bank before constructing a Run-Handoff
+training environment. Play and export work independently of this bank.
+
+```bash
+uv run scripts/collect_walk_starts.py --walking walk.onnx
+uv run --with pytest python -m pytest tests/test_skill_handoff.py tests/test_handoff_cuda.py
+uv run scripts/validate_skill_chain.py --walking walk.onnx --standing stand.onnx \
+    --running run.onnx --json build/chain.json
+```
+
+The default bank is `build/walk_starts.npz`. Set `MICRODUCK_WALK_BANK` to
+override it. The collector records root and servo state and three actions from
+the walking policy. Use the same joint order, 50 Hz control, and BAM scene for
+collection and evaluation. The contact and actuator history is rebuilt on reset.
+
+Use `--skill-profile nominal` with `--new-cmd-obs`, projected gravity and BAM
+for unassisted switching. The `latency` profile also delays servo targets by 3–6
+physics steps, joint velocities by one control tick and IMU observations by
+0–1 control ticks. Both check the ONNX contract and reject head assistance.
+Only `assisted` allows the demonstration flag `--level-run-head` in these
+profiles. The chain script checks four walk-to-run timings in both unassisted
+profiles and returns nonzero if any trial fails, unless given `--report-only`.
+Review the separate gaze, speed and drift measurements before selecting a model.
 
 ### Backlash variants
 

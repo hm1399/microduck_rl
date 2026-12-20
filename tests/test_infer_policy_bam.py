@@ -141,6 +141,27 @@ def test_run_switch_and_recovery_priority(motion_policy):
     assert not policy.run_requested
 
 
+@pytest.mark.parametrize("twist", [(-.3, 0., 0.), (0., .3, 0.), (0., -.3, 0.)])
+def test_held_shift_changes_direction_only_once(ip, motion_policy, twist):
+    policy = motion_policy
+    policy.command = np.zeros(13, dtype=np.float32)
+    gate = policy.skill_gate = ip.SkillGate()
+    pose = dict(height=.12, tilt=2., speed=0., angular=0., supported=True, idle=True)
+    for _ in range(10):
+        gate.observe(**pose)
+    policy.set_vel_cmd(.5, run=True)
+    gate.observe(**(pose | {"speed": .5, "idle": False}))
+    policy.set_vel_cmd(*twist, run=True)
+    assert gate.waiting and policy.current_policy == "standing"
+    np.testing.assert_array_equal(policy.command[:3], 0.)
+    for _ in range(10):
+        gate.observe(**pose)
+    for _ in range(5):
+        policy.set_vel_cmd(*twist, run=True)
+        assert not gate.waiting and policy.current_policy == "running"
+        np.testing.assert_allclose(policy.command[:3], twist)
+
+
 def test_remote_run_flag_is_explicit_and_backwards_compatible(ip):
     import socket
 

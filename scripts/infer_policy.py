@@ -15,10 +15,16 @@ import termios
 import threading
 import time
 import tty
+from pathlib import Path
 import numpy as np
 import mujoco
 import mujoco.viewer
 import onnxruntime as ort
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from mjlab_microduck.skill_contract import (
+    ACTION_SCALE, DECIMATION, DT, HOME, JOINTS, SKILLS, SkillGate, TrainingLatency, check_session,
+)
 
 MICRODUCK_XML = "src/mjlab_microduck/robot/microduck/scene.xml"
 # MICRODUCK_XML = "src/mjlab_microduck/robot/microduck/scene_ramps.xml"
@@ -124,22 +130,7 @@ BALL_RADIUS = 0.035
 # STAND2 pose (matches HOME_FRAME in microduck_constants.py): trunk shifted
 # ~5mm forward so the CoM sits over the ankle axis. Leg pitch chain leaned
 # forward vs the old pose: hip_pitch 30°→26.24°, ankle 30°→25.95°, knee 0°→0.28°.
-DEFAULT_POSE = np.array([
-    0.0,      # left_hip_yaw
-    -0.0873,  # left_hip_roll
-    -0.4579,  # left_hip_pitch
-    -0.0049,  # left_knee
-    0.4530,   # left_ankle
-    0.3491,   # neck_pitch
-    0.3491,   # head_pitch
-    0.0,      # head_yaw
-    0.0,      # head_roll
-    0.0,      # right_hip_yaw
-    0.0873,   # right_hip_roll
-    0.4579,   # right_hip_pitch
-    0.0049,   # right_knee
-    -0.4530,  # right_ankle
-], dtype=np.float32)
+DEFAULT_POSE = np.asarray(HOME, dtype=np.float32)
 
 
 class TerminalInput:
@@ -273,6 +264,9 @@ class RemoteControlInput:
 
 
 class PolicyInference:
+    skill_gate = None
+    latency = None
+
     def __init__(self, model, data, walking_onnx_path=None, action_scale=1.0, bam_ctrl=None,
                  delay_min_lag=0, delay_max_lag=0,
                  standing_onnx_path=None, switch_threshold=0.05,
@@ -283,7 +277,7 @@ class PolicyInference:
                  roulade_onnx_path=None,
                  kick_duration=3.0, roulade_duration=2.0,
                  auto_recover=False, running_onnx_path=None,
-                 level_run_head=False):
+                 level_run_head=False, skill_profile=None, latency_seed=42):
         self.bam_ctrl = bam_ctrl  # bam.mujoco.MujocoController (None = legacy position actuators)
         self.model = model
         self.data = data
@@ -444,6 +438,7 @@ class PolicyInference:
         # yaw frame) and optional ball freejoint (present in scene_ball.xml).
         _trunk_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "trunk_base_freejoint")
         self._trunk_qpos_adr = int(model.jnt_qposadr[_trunk_jid])
+        self._trunk_qvel_adr = int(model.jnt_dofadr[_trunk_jid])
         _ball_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "ball_free")
         if _ball_jid >= 0:
             self.ball_qpos_adr = int(model.jnt_qposadr[_ball_jid])
@@ -543,6 +538,61 @@ class PolicyInference:
             self.action_buffer = None
             self.current_lag = 0
 
+        self.skill_profile = skill_profile
+        if skill_profile is not None:
+            if skill_profile not in ("nominal", "latency", "assisted"):
+                raise ValueError("Unknown skill profile")
+            if (not new_cmd_obs or not use_projected_gravity or bam_ctrl is None or self.use_delay
+                    or action_scale != ACTION_SCALE or not math.isclose(model.opt.timestep, DT)
+                    or tuple(model.actuator(i).name for i in range(model.nu)) != JOINTS):
+                raise ValueError("Skill profile requires the 50 Hz flat BAM contract without legacy delay")
+            if level_run_head and skill_profile != "assisted":
+                raise ValueError("Head compensation is forbidden during capability evaluation")
+            paths = dict(walking=walking_onnx_path, standing=standing_onnx_path,
+                         running=running_onnx_path, ground_pick=ground_pick_onnx_path,
+                         sit=sitstand_onnx_path or sit_onnx_path, slope=slope_onnx_path,
+                         kick_left=kick_left_onnx_path, kick_right=kick_right_onnx_path,
+                         roulade=roulade_onnx_path)
+            for name, spec in SKILLS.items():
+                if spec.session != name:
+                    continue
+                session = self.behavior_sessions.get(name) or getattr(self, f"{name}_session", None)
+                if session is not None:
+                    check_session(session, name, paths[name])
+            self.skill_gate = SkillGate()
+            self._floor = model.geom("floor").id
+            self._feet = {model.geom(f"{side}_foot_collision").id for side in ("left", "right")}
+            if skill_profile == "latency":
+                self.latency = TrainingLatency(latency_seed)
+            print(f"[skills] {skill_profile} | head compensation={level_run_head}")
+
+    def reset_skill_state(self):
+        if self.skill_gate is not None:
+            self.skill_gate = SkillGate()
+        if self.latency is not None:
+            self.latency.reset()
+        self._head_exit_steps = 0
+        self.recovering_from_fall = self.run_requested = False
+        self._upright_streak = 0
+
+    def _permit_entry(self, name):
+        if self.skill_gate is None:
+            return True
+        busy = (self.recovering_from_fall or self.ground_pick_mode or self.sit_mode
+                or self.slope_mode or self.behavior_mode is not None
+                or self.current_policy == "braking" or np.any(self.vel_cmd))
+        if not self.skill_gate.permits(name, busy=busy):
+            print(f"[skills] rejected {name}: {self.skill_gate.reason}")
+            return False
+        self.skill_gate.rest_ticks = 0
+        return True
+
+    def skill_status(self):
+        return dict(active="recovering" if self.recovering_from_fall else self.current_policy,
+                    requested_run=self.run_requested, waiting=bool(self.skill_gate and self.skill_gate.waiting),
+                    reason=self.skill_gate.reason if self.skill_gate else "",
+                    profile=self.skill_profile, head_assist=self.level_run_head)
+
     def _update_command(self):
         """Update self.command (fed into obs) based on current policy and commands.
 
@@ -616,20 +666,26 @@ class PolicyInference:
         new_policy = "standing" if magnitude <= self.switch_threshold else "walking"
         if new_policy == "walking" and self.run_requested and self.running_session:
             new_policy = "running"
+        if self.skill_gate is not None:
+            # The pad repeats commands while held. Only a change away from
+            # forward running requires a stop, never a repeated reverse packet.
+            new_policy = self.skill_gate.select(
+                self.current_policy, new_policy, self.vel_cmd, active_vx=self.command[0],
+            )
         # Immediately send zero twist, but let the runner brake before handing
         # its folded neck to the standing policy. Recovery always preempts this.
         if new_policy == "standing" and self._head_exit_steps:
             new_policy = "braking"
         if new_policy != self.current_policy:
             self.current_policy = new_policy
-            self.ort_session = (self.running_session if new_policy == "braking"
-                                else getattr(self, f"{new_policy}_session"))
+            self.ort_session = getattr(self, f"{SKILLS[new_policy].session}_session")
             print(f"Switched to {self.current_policy} policy (vel magnitude: {magnitude:.3f})")
             self._update_command()
 
     def update_auto_recover(self):
         """Auto-handoff to standing recovery policy on fall and back after upright confirmation."""
-        if not (self.auto_recover and self.walking_session and self.standing_session):
+        recover = self.auto_recover and self.walking_session and self.standing_session
+        if not recover and self.skill_gate is None:
             return
         if self.ground_pick_mode or self.sit_mode or self.slope_mode or self.behavior_mode is not None:
             return
@@ -639,9 +695,25 @@ class PolicyInference:
         cos_tilt = max(-1.0, min(1.0, 1.0 - 2.0 * (qx * qx + qy * qy)))
         tilt_deg = math.degrees(math.acos(cos_tilt))
 
+        if self.skill_gate is not None:
+            contacts = self.data.contact.geom
+            support = {int(b if a == self._floor else a) for a, b in contacts
+                       if a == self._floor or b == self._floor}
+            v = self.data.qvel[self._trunk_qvel_adr:self._trunk_qvel_adr + 6]
+            self.skill_gate.observe(height=z, tilt=tilt_deg, speed=np.linalg.norm(v[:3]),
+                                    angular=np.linalg.norm(v[3:]), supported=self._feet <= support,
+                                    idle=(not np.any(self.vel_cmd) or self.skill_gate.waiting)
+                                    and not self.recovering_from_fall)
+            if self.skill_gate.waiting and not self.recovering_from_fall:
+                self._update_policy_session()
+        if not recover:
+            return
+
         if not self.recovering_from_fall:
             if tilt_deg > 40.0 or z < 0.085:
                 self.recovering_from_fall = True
+                if self.skill_gate is not None:
+                    self.skill_gate = SkillGate()
                 self._head_exit_steps = 0
                 self._upright_streak = 0
                 if self.current_policy != "standing":
@@ -663,6 +735,8 @@ class PolicyInference:
 
     def set_vel_cmd(self, lin_vel_x=0.0, lin_vel_y=0.0, ang_vel_z=0.0, *, run=False):
         """Set velocity command (used for walking / policy switching)."""
+        if not np.isfinite([lin_vel_x, lin_vel_y, ang_vel_z]).all():
+            raise ValueError("Nonfinite velocity command")
         self.run_requested = run and self.running_session is not None
         self.vel_cmd = np.array([lin_vel_x, lin_vel_y, ang_vel_z], dtype=np.float32)
         self._update_policy_session()
@@ -691,6 +765,8 @@ class PolicyInference:
             return
         if self.behavior_mode is not None:
             print(f"Cannot toggle slope mode during {self.behavior_mode}")
+            return
+        if not self.slope_mode and not self._permit_entry("slope"):
             return
         self.slope_mode = not self.slope_mode
         if self.slope_mode:
@@ -824,6 +900,8 @@ class PolicyInference:
         if self.behavior_mode is not None:
             print(f"Cannot ground pick during {self.behavior_mode}")
             return
+        if not self._permit_entry("ground_pick"):
+            return
         self.ground_pick_mode = True
         self.ground_pick_phase = 0.0
         self.ort_session = self.ground_pick_session
@@ -840,6 +918,7 @@ class PolicyInference:
         else:
             self.current_policy = "standing"
             self.ort_session = self.standing_session
+        self._update_policy_session()
         self._update_command()
         print(f"Ground pick: done → back to {self.current_policy}")
 
@@ -880,6 +959,8 @@ class PolicyInference:
             return
         if self.slope_mode:
             print(f"Cannot start {name} during slope mode")
+            return
+        if not self._permit_entry(name):
             return
         if name in ("kick_left", "kick_right"):
             self._place_ball(name)
@@ -931,6 +1012,7 @@ class PolicyInference:
             # sitstand-only setup: the sitstand policy holds the stand (flag 0).
             self.current_policy = "sit"
             self.ort_session = self.sit_session
+        self._update_policy_session()
         self._update_command()
         print(f"{name}: done → back to {self.current_policy}")
 
@@ -953,6 +1035,8 @@ class PolicyInference:
             return
         if self.behavior_mode is not None:
             print(f"Cannot sit during {self.behavior_mode}")
+            return
+        if not self.sit_mode and not self._permit_entry("sit"):
             return
         self.sit_mode = not self.sit_mode
         if self.sit_mode:
@@ -1007,6 +1091,10 @@ class PolicyInference:
         """Run policy inference and return action."""
         correction = self._run_head_correction()
         obs = self.get_observations()
+        if self.latency is not None:
+            obs = self.latency.observe(obs)
+        if self.skill_gate is not None and (obs.shape != (61,) or not np.isfinite(obs).all()):
+            raise ValueError("Invalid skill observation")
         if correction is not None:
             # The command suffix starts with twist(3), neck_pitch, head_pitch.
             obs[-self.command.size + 4] = -0.6 * correction
@@ -1014,6 +1102,8 @@ class PolicyInference:
         session = self.ort_session
         action = session.run([session.get_outputs()[0].name], {session.get_inputs()[0].name: obs_batch})[0]
         action = action.squeeze(0).astype(np.float32)
+        if self.skill_gate is not None and (action.shape != (14,) or not np.isfinite(action).all()):
+            raise ValueError("Invalid skill action")
         if correction is not None:
             # Preserve the corrected action in observation history. Only the head
             # pitch servo receives a residual, in radians relative to HOME.
@@ -1042,7 +1132,21 @@ class PolicyInference:
         if not self.new_cmd_obs:
             target_positions = target_positions.copy()
             target_positions[5:9] += self.head_offset
-        self.set_position_targets(target_positions)
+        if self.latency is None:
+            self.set_position_targets(target_positions)
+        else:
+            self.latency.pending = target_positions.copy()
+
+    def step_physics(self):
+        """One policy interval, shared by interactive and headless replay."""
+        for _ in range(DECIMATION):
+            if self.latency is not None:
+                target = self.latency.physics_target()
+                if target is not None:
+                    self.set_position_targets(target)
+            if self.bam_ctrl is not None:
+                self.bam_ctrl.update()
+            mujoco.mj_step(self.model, self.data)
 
     def set_position_targets(self, target_positions):
         """Send joint position targets to the actuators.
@@ -1338,6 +1442,8 @@ def main():
         help="Path to walking/running motion policy ONNX file",
     )
     parser.add_argument("--running", help="Optional 61D running ONNX selected by the arrow pad's Shift key")
+    parser.add_argument("--skill-profile", choices=("nominal", "latency", "assisted"),
+                        help="Validate the MicroDuck skill contract and gate unsafe transitions")
     parser.add_argument("--level-run-head", action="store_true",
                         help="Sim-only forward head compensation for Run-Sym v1 at 0.4-0.5 m/s")
     parser.add_argument("--run-speed", type=float, default=0.50, help="Maximum forward command for --running")
@@ -1422,6 +1528,10 @@ def main():
                              "true trunk pose every second and at exit. Drives the robot around to "
                              "compare drift; combine with --odom-anchor-points to see each anchor.")
     args = parser.parse_args()
+    if args.skill_profile and (args.kp_fw != BAM_KP_FW or not BAM_VIN_RANGE[0] <= args.vin <= BAM_VIN_RANGE[1]
+                               or not 0 <= args.vin_drop_gain <= BAM_VIN_DROP_GAIN_RANGE[1]
+                               or args.current_limit or args.no_bam or args.raw_accelerometer):
+        parser.error("Skill profile requires supported BAM settings and projected gravity")
 
     if args.running and not (0 < args.run_speed <= 1.05):
         parser.error("--run-speed must be in (0, 1.05]")
@@ -1472,10 +1582,10 @@ def main():
         bam_model = load_bam_model(args.kp_fw, args.vin, args.current_limit)
         vin_drop_gain = args.vin_drop_gain if args.vin_drop_gain > 0 else None
         model, data, bam_ctrl, _bam_names = load_mujoco_with_bam(
-            xml_path, bam_model, 0.005, vin_drop_gain, BAM_VIN_MIN)
+            xml_path, bam_model, DT, vin_drop_gain, BAM_VIN_MIN)
     else:
         model = mujoco.MjModel.from_xml_path(xml_path)
-        model.opt.timestep = 0.005
+        model.opt.timestep = DT
         data = mujoco.MjData(model)
         print("Legacy MuJoCo position actuators (--no-bam): NOT the actuator the policy was trained with")
 
@@ -1520,6 +1630,7 @@ def main():
         walking_onnx_path=args.walking,
         running_onnx_path=args.running,
         level_run_head=args.level_run_head,
+        skill_profile=args.skill_profile,
         action_scale=args.action_scale,
         delay_min_lag=delay_min_lag,
         delay_max_lag=delay_max_lag,
@@ -1614,10 +1725,7 @@ def main():
         policy.behavior_time_left = 0.0
         policy.sit_mode = False
         policy.slope_mode = False
-        policy.recovering_from_fall = False
-        policy._upright_streak = 0
-        policy.run_requested = False
-        policy._head_exit_steps = 0
+        policy.reset_skill_state()
         if policy.walking_session:
             policy.current_policy = "walking"
             policy.ort_session = policy.walking_session
@@ -1679,7 +1787,7 @@ def main():
     print("Close viewer window to exit")
     print()
 
-    decimation = 4
+    decimation = DECIMATION
     control_step_count = 0
     control_dt = decimation * model.opt.timestep
 
@@ -2173,14 +2281,7 @@ def main():
                         print(f"  Applied ctrl ({ctrl_kind}, first 5): {data.ctrl[:5]}")
                         print(f"  Applied ctrl ({ctrl_kind}, last 5):  {data.ctrl[-5:]}")
 
-                for _ in range(decimation):
-                    if bam_ctrl is not None:
-                        # BAM owns control/torque/friction: update() runs the
-                        # firmware P-loop + DC-motor equation, writes the torque
-                        # to data.ctrl and pushes the friction budget onto the
-                        # dofs so MuJoCo's solver applies it on this step.
-                        bam_ctrl.update()
-                    mujoco.mj_step(model, data)
+                policy.step_physics()
 
                 if odom_compare is not None:
                     odom_compare.step(data)

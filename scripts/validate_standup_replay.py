@@ -34,8 +34,7 @@ from infer_policy import (
 )
 
 
-CONTROL_DT = 0.02  # 4 x 0.005 s, matching infer_policy.py
-DECIMATION = 4
+from mjlab_microduck.skill_contract import CONTROL_DT, DECIMATION, DT
 DEFAULT_PREPARE_S = 1.0
 DEFAULT_RECOVERY_S = 5.0
 DEFAULT_HOLD_S = 5.0
@@ -157,7 +156,7 @@ class StandupReplay:
     ) -> None:
         bam_model = load_bam_model(kp_fw, vin, None)
         self.model, self.data, self.bam_ctrl, _ = load_mujoco_with_bam(
-            str(scene_path), bam_model, 0.005, vin_drop_gain, 6.0
+            str(scene_path), bam_model, DT, vin_drop_gain, 6.0
         )
         dofs = self.bam_ctrl.dof_indexes
         self.initial_bam_friction = self.model.dof_frictionloss[dofs].copy()
@@ -214,6 +213,7 @@ class StandupReplay:
         ]
 
     def reset(self) -> None:
+        self.policy.reset_skill_state()
         mujoco.mj_resetData(self.model, self.data)
         # BAM writes these model fields after every physics step. mj_resetData
         # only clears MjData. Restore them before the first contact solve.
@@ -284,9 +284,7 @@ class StandupReplay:
     def _step(self) -> None:
         action = self.policy.infer()
         self.policy.apply_action(action)
-        for _ in range(DECIMATION):
-            self.bam_ctrl.update()
-            mujoco.mj_step(self.model, self.data)
+        self.policy.step_physics()
 
     def run_case(self, case: ReplayCase) -> dict[str, Any]:
         self.reset()

@@ -33,6 +33,7 @@ from .microduck_velocity_env_cfg import (
     MicroduckVelocitySymRlCfg,
     MicroduckRunSymRlCfg,
 )
+from .microduck_handoff_env_cfg import HandoffRlCfg, make_handoff_env_cfg
 from .microduck_stand_env_cfg import (
     make_microduck_v4_stand_env_cfg,
     MicroduckV4StandRlCfg,
@@ -163,6 +164,14 @@ register_mjlab_task(
     env_cfg=make_microduck_run_level_env_cfg(),
     play_env_cfg=make_microduck_run_level_env_cfg(play=True),
     rl_cfg=MicroduckRunLevelRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-Run-Handoff-Flat-MicroDuck",
+    env_cfg=make_handoff_env_cfg(),
+    play_env_cfg=make_handoff_env_cfg(play=True),
+    rl_cfg=HandoffRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
