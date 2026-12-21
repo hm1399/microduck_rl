@@ -104,6 +104,8 @@ def motion_policy(ip):
     policy.running_session = object()
     policy.standing_session = object()
     policy._head_exit_steps = 0
+    policy.timed_run_stop = False
+    policy._run_stop = None
     policy.current_policy = "standing"
     policy.ort_session = policy.standing_session
     policy.ground_pick_mode = policy.sit_mode = policy.slope_mode = False
@@ -139,6 +141,135 @@ def test_run_switch_and_recovery_priority(motion_policy):
     policy.set_vel_cmd(0)
     assert policy.ort_session is policy.standing_session
     assert not policy.run_requested
+
+
+@pytest.fixture
+def timed_policy(ip, motion_policy):
+    from types import SimpleNamespace
+
+    p = motion_policy
+    p.skill_gate = ip.SkillGate()
+    p.timed_run_stop = True
+    p._floor, p._feet, p._trunk_qvel_adr = 0, {2, 3}, 0
+    p.command = np.zeros(13, dtype=np.float32)
+    p.vel_cmd = np.zeros(3, dtype=np.float32)
+    p.data.qpos[2] = .12
+    p.data.qvel = np.zeros(6)
+    p.data.contact = SimpleNamespace(geom=[(0, 2), (3, 0)])
+    for _ in range(3):
+        p.update_auto_recover()
+    p.set_vel_cmd(.5, run=True)
+    return p
+
+
+def test_unassisted_stop_keeps_zero_twist_and_counts_physics_ticks_only(ip, timed_policy, monkeypatch):
+    from mjlab_microduck.skill_contract import RUN_STOP_LIMIT
+
+    p = timed_policy
+    p.bam_ctrl, p.model = None, None
+    monkeypatch.setattr(ip.mujoco, "mj_step", lambda *_: None)
+    p.data.qvel[0] = .50
+    p.set_vel_cmd(0)
+    for tick in range(RUN_STOP_LIMIT):
+        for _ in range(3):
+            p.set_vel_cmd(0)
+            p.update_auto_recover()
+        assert p._run_stop.ticks == tick and p.current_policy == "braking"
+        assert p.ort_session is p.running_session and not p.command.any()
+        assert not p.run_requested and p._head_exit_steps == 0
+        assert not p._permit_entry("kick_left")
+        p.step_physics()
+    p.update_auto_recover()
+    assert p._run_stop is None and p.ort_session is p.standing_session
+    assert p.current_policy == "standing" and not p.command.any()
+
+
+def test_timed_braking_is_cancelled_by_forward_motion_and_reset(timed_policy):
+    p = timed_policy
+    for speed, run, expected in [(.35, False, "walking"), (.50, True, "running")]:
+        p.set_vel_cmd(.5, run=True)
+        p.set_vel_cmd(0.)
+        p.set_vel_cmd(speed, run=run)
+        assert p.current_policy == expected and p._run_stop is None
+        assert p.command[0] == pytest.approx(speed)
+    p.set_vel_cmd(0.)
+    p.reset_skill_state()
+    assert p._run_stop is None
+
+
+def test_timed_braking_yields_to_recovery_and_holds_reverse(timed_policy):
+    p = timed_policy
+    p.set_vel_cmd(0.)
+    p.set_vel_cmd(-.25)
+    assert p.skill_gate.waiting and not p.command.any()
+    p.data.qpos[2] = .075
+    p.update_auto_recover()
+    assert p._run_stop is None and p.recovering_from_fall
+    assert p.ort_session is p.standing_session and not p.command.any()
+
+
+def test_braking_counts_contiguous_low_speed_and_has_a_deadline(ip):
+    from mjlab_microduck.skill_contract import (
+        RUN_STOP_ANGULAR, RUN_STOP_LIMIT, RUN_STOP_MIN, RUN_STOP_SPEED, RUN_STOP_STREAK,
+    )
+    sustained, interrupted, fast = ip.RunStop(), ip.RunStop(), ip.RunStop()
+    for tick in range(1, RUN_STOP_LIMIT + 1):
+        sustained.advance(RUN_STOP_SPEED)
+        interrupted.advance(.5 if tick == RUN_STOP_MIN else 0.)
+        fast.advance(.5)
+        assert sustained.ready(RUN_STOP_ANGULAR) == (tick >= RUN_STOP_MIN)
+        assert sustained.ready(RUN_STOP_ANGULAR + .01) == (tick == RUN_STOP_LIMIT)
+        assert interrupted.ready(0.) == (tick >= min(RUN_STOP_MIN + RUN_STOP_STREAK, RUN_STOP_LIMIT))
+        assert fast.ready(0.) == (tick == RUN_STOP_LIMIT)
+
+
+@pytest.mark.parametrize("twist", [(.42, 0., .85), (.5, 0., -.5), (.4, 0., 0.)])
+def test_timed_rule_only_handles_straight_half_speed(timed_policy, twist):
+    p = timed_policy
+    p.set_vel_cmd(*twist, run=True)
+    p.set_vel_cmd(0.)
+    assert p.current_policy == "standing" and p._run_stop is None
+
+
+@pytest.mark.parametrize("overrides", [{"auto_recover": False}, {"level_run_head": True},
+                                        {"running_onnx_path": None}, {"skill_profile": "assisted"},
+                                        {"skill_profile": None}])
+def test_timed_stop_rejects_missing_guards(ip, overrides):
+    options = dict(auto_recover=True, skill_profile="nominal", running_onnx_path="run.onnx")
+    with pytest.raises(ValueError, match="Timed stopping"):
+        ip.PolicyInference(None, None, timed_run_stop=True, **(options | overrides))
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_only_new_linux_render_thread_is_joined_after_close(ip, monkeypatch, platform):
+    from contextlib import contextmanager
+    from unittest.mock import Mock
+
+    old, render, other = Mock(), Mock(), Mock()
+    old.name = "Thread-1 (_launch_internal)"
+    render.name = "Thread-2 (_launch_internal)"
+    other.name = "Thread-3 (unrelated)"
+    render.daemon = old.daemon = other.daemon = True
+    render.is_alive.return_value = False
+    before_and_after = iter([[old], [old, render, other]])
+    monkeypatch.setattr(ip.sys, "platform", platform)
+    monkeypatch.setattr(ip.threading, "enumerate", lambda: next(before_and_after))
+
+    @contextmanager
+    def launch(*args, **kwargs):
+        try:
+            yield "active"
+        finally:
+            render.join.assert_not_called()
+
+    monkeypatch.setattr(ip.mujoco.viewer, "launch_passive", launch)
+    with pytest.raises(KeyboardInterrupt):
+        with ip._viewer_session(None, None) as handle:
+            assert handle == "active"
+            raise KeyboardInterrupt
+    old.join.assert_not_called()
+    other.join.assert_not_called()
+    assert render.join.call_count == int(platform == "linux")
 
 
 @pytest.mark.parametrize("twist", [(-.3, 0., 0.), (0., .3, 0.), (0., -.3, 0.)])

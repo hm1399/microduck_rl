@@ -15,6 +15,7 @@ import termios
 import threading
 import time
 import tty
+from contextlib import contextmanager
 from pathlib import Path
 import numpy as np
 import mujoco
@@ -23,7 +24,8 @@ import onnxruntime as ort
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from mjlab_microduck.skill_contract import (
-    ACTION_SCALE, DECIMATION, DT, HOME, JOINTS, SKILLS, SkillGate, TrainingLatency, check_session,
+    ACTION_SCALE, DECIMATION, DT, HOME, JOINTS, RUN_SPEED, SKILLS, RunStop, SkillGate,
+    TrainingLatency, check_session,
 )
 
 MICRODUCK_XML = "src/mjlab_microduck/robot/microduck/scene.xml"
@@ -277,7 +279,12 @@ class PolicyInference:
                  roulade_onnx_path=None,
                  kick_duration=3.0, roulade_duration=2.0,
                  auto_recover=False, running_onnx_path=None,
-                 level_run_head=False, skill_profile=None, latency_seed=42):
+                 level_run_head=False, skill_profile=None, latency_seed=42, timed_run_stop=False):
+        if timed_run_stop and (skill_profile not in ("nominal", "latency") or level_run_head
+                               or not running_onnx_path or not auto_recover):
+            raise ValueError("Timed stopping needs an unassisted skill profile, running and auto-recovery")
+        self.timed_run_stop = timed_run_stop
+        self._run_stop = None
         self.bam_ctrl = bam_ctrl  # bam.mujoco.MujocoController (None = legacy position actuators)
         self.model = model
         self.data = data
@@ -565,6 +572,8 @@ class PolicyInference:
             if skill_profile == "latency":
                 self.latency = TrainingLatency(latency_seed)
             print(f"[skills] {skill_profile} | head compensation={level_run_head}")
+            if timed_run_stop:
+                print("[skills] timed run stop enabled for straight 0.50 m/s runs")
 
     def reset_skill_state(self):
         if self.skill_gate is not None:
@@ -572,6 +581,7 @@ class PolicyInference:
         if self.latency is not None:
             self.latency.reset()
         self._head_exit_steps = 0
+        self._run_stop = None
         self.recovering_from_fall = self.run_requested = False
         self._upright_streak = 0
 
@@ -672,9 +682,17 @@ class PolicyInference:
             new_policy = self.skill_gate.select(
                 self.current_policy, new_policy, self.vel_cmd, active_vx=self.command[0],
             )
-        # Immediately send zero twist, but let the runner brake before handing
-        # its folded neck to the standing policy. Recovery always preempts this.
-        if new_policy == "standing" and self._head_exit_steps:
+        # Only a genuine release from the evaluated straight run starts the
+        # unassisted transition. Repeated zero packets must never restart it.
+        if self.timed_run_stop:
+            if new_policy != "standing":
+                self._run_stop = None
+            elif (self.current_policy == "running" and not np.any(self.vel_cmd)
+                  and self.command[0] == RUN_SPEED and not np.any(self.command[1:])):
+                self._run_stop = RunStop()
+        # Both braking paths give the runner a zero twist immediately. The
+        # optional assisted demo has a separate timer and different actions.
+        if new_policy == "standing" and (self._head_exit_steps or self._run_stop is not None):
             new_policy = "braking"
         if new_policy != self.current_policy:
             self.current_policy = new_policy
@@ -700,11 +718,15 @@ class PolicyInference:
             support = {int(b if a == self._floor else a) for a, b in contacts
                        if a == self._floor or b == self._floor}
             v = self.data.qvel[self._trunk_qvel_adr:self._trunk_qvel_adr + 6]
+            angular = np.linalg.norm(v[3:])
             self.skill_gate.observe(height=z, tilt=tilt_deg, speed=np.linalg.norm(v[:3]),
-                                    angular=np.linalg.norm(v[3:]), supported=self._feet <= support,
+                                    angular=angular, supported=self._feet <= support,
                                     idle=(not np.any(self.vel_cmd) or self.skill_gate.waiting)
                                     and not self.recovering_from_fall)
-            if self.skill_gate.waiting and not self.recovering_from_fall:
+            if self._run_stop is not None and self._run_stop.ready(angular):
+                self._run_stop = None
+                self._update_policy_session()
+            elif self.skill_gate.waiting and not self.recovering_from_fall:
                 self._update_policy_session()
         if not recover:
             return
@@ -715,6 +737,7 @@ class PolicyInference:
                 if self.skill_gate is not None:
                     self.skill_gate = SkillGate()
                 self._head_exit_steps = 0
+                self._run_stop = None
                 self._upright_streak = 0
                 if self.current_policy != "standing":
                     self.current_policy = "standing"
@@ -1109,7 +1132,7 @@ class PolicyInference:
             # pitch servo receives a residual, in radians relative to HOME.
             idx = self._head_pitch_id
             action[idx] = np.clip(action[idx] - correction, -1.6, 1.1)
-        if self.current_policy == "braking" and not self._head_exit_steps:
+        if self.current_policy == "braking" and not self._head_exit_steps and self._run_stop is None:
             self._update_policy_session()
             self._update_command()
         self.last_action = action.copy()
@@ -1147,6 +1170,9 @@ class PolicyInference:
             if self.bam_ctrl is not None:
                 self.bam_ctrl.update()
             mujoco.mj_step(self.model, self.data)
+        if self._run_stop is not None:
+            v = self.data.qvel[self._trunk_qvel_adr:self._trunk_qvel_adr + 2]
+            self._run_stop.advance(np.linalg.norm(v))
 
     def set_position_targets(self, target_positions):
         """Send joint position targets to the actuators.
@@ -1433,6 +1459,26 @@ class OdomAnchorOverlay:
             scn.ngeom += 1
 
 
+@contextmanager
+def _viewer_session(model, data):
+    """Let MuJoCo finish destroying its Linux GL context before Python exits."""
+    before = set(threading.enumerate()) if sys.platform == "linux" else None
+    render_threads = []
+    try:
+        with mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False) as viewer:
+            # MuJoCo 3.10 Handle.close() only requests exit. Its render loop
+            # runs on a daemon thread on Linux. macOS uses mjpython's UI thread.
+            if before is not None:
+                render_threads = [t for t in threading.enumerate() if t not in before
+                                  and t.daemon and t.name.endswith("(_launch_internal)")]
+            yield viewer
+    finally:
+        for thread in render_threads:
+            thread.join(timeout=5.)
+            if thread.is_alive():
+                print("Warning: MuJoCo viewer shutdown timed out", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run ONNX policy in MuJoCo")
     parser.add_argument("--roller", action="store_true", help="Use roller skate robot XML (robot_walk_rollers.xml)")
@@ -1444,6 +1490,8 @@ def main():
     parser.add_argument("--running", help="Optional 61D running ONNX selected by the arrow pad's Shift key")
     parser.add_argument("--skill-profile", choices=("nominal", "latency", "assisted"),
                         help="Validate the MicroDuck skill contract and gate unsafe transitions")
+    parser.add_argument("--timed-run-stop", action="store_true",
+                        help="Test delayed standing takeover on release from a straight 0.50 m/s run")
     parser.add_argument("--level-run-head", action="store_true",
                         help="Sim-only forward head compensation for Run-Sym v1 at 0.4-0.5 m/s")
     parser.add_argument("--run-speed", type=float, default=0.50, help="Maximum forward command for --running")
@@ -1630,6 +1678,7 @@ def main():
         walking_onnx_path=args.walking,
         running_onnx_path=args.running,
         level_run_head=args.level_run_head,
+        timed_run_stop=args.timed_run_stop,
         skill_profile=args.skill_profile,
         action_scale=args.action_scale,
         delay_min_lag=delay_min_lag,
@@ -2148,8 +2197,7 @@ def main():
     if remote_input is not None:
         print(f"  Virtual joystick: udp://{args.control_host}:{args.control_port}")
 
-    with TerminalInput() as term, \
-         mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False) as viewer:
+    with TerminalInput() as term, _viewer_session(model, data) as viewer:
         odom_overlay = OdomAnchorOverlay(model, load_odom_anchor_sets(args.odom_anchor_points)) \
             if args.odom_anchor_points else None
         odom_compare = OdomCompare(model, load_odom_anchor_sets()) if args.odom_compare else None

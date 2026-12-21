@@ -150,6 +150,16 @@ profiles. The chain script checks four walk-to-run timings in both unassisted
 profiles and returns nonzero if any trial fails, unless given `--report-only`.
 Review the separate gaze, speed and drift measurements before selecting a model.
 
+For the Run-Handoff 750 stop experiment, add `--timed-run-stop` to
+`scripts/infer_policy.py` with walking, standing and running policies,
+`--new-cmd-obs --skill-profile nominal --auto-recover`. The `latency` profile
+also works. Releasing a straight 0.50 m/s run sends zero twist immediately.
+The runner brakes on that command until a bounded handoff to the standing
+policy. A new forward command can cancel braking. Recovery preempts it.
+The switch is opt-in and does not enable head correction. Add the same flag
+to `scripts/validate_skill_chain.py` to require this transition in all eight
+trials. This experiment is limited to the simulator.
+
 ### Backlash variants
 
 Every main task has a **Backlash** twin that trains on a model with ±1° of gear

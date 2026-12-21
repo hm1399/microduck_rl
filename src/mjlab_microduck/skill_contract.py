@@ -23,6 +23,29 @@ COMMANDS = ("twist", "head_pose", "body_pose")
 ACTION_SCALE = 1.0
 WALK_SPEED = 0.35
 RUN_SPEED = 0.50
+RUN_STOP_MIN = 16
+RUN_STOP_LIMIT = 24
+RUN_STOP_SPEED = .14
+RUN_STOP_STREAK = 2
+RUN_STOP_ANGULAR = .8
+
+
+@dataclass
+class RunStop:
+    """One unassisted stop. Count executed actions, never joystick packets."""
+
+    ticks: int = 0
+    slow_ticks: int = 0
+
+    def advance(self, speed_xy):
+        self.ticks += 1
+        self.slow_ticks = self.slow_ticks + 1 if speed_xy <= RUN_STOP_SPEED else 0
+
+    def ready(self, angular):
+        return self.ticks >= RUN_STOP_LIMIT or (
+            self.ticks >= RUN_STOP_MIN and self.slow_ticks >= RUN_STOP_STREAK
+            and angular <= RUN_STOP_ANGULAR
+        )
 
 
 def check_normalizer(path):
