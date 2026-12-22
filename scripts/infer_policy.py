@@ -1162,8 +1162,8 @@ class PolicyInference:
         else:
             self.latency.pending = target_positions.copy()
 
-    def step_physics(self):
-        """One policy interval, shared by interactive and headless replay."""
+    def step_physics(self, *, on_substep=None):
+        """One policy interval, optionally reading contacts after each solve."""
         for _ in range(DECIMATION):
             if self.latency is not None:
                 target = self.latency.physics_target()
@@ -1172,6 +1172,8 @@ class PolicyInference:
             if self.bam_ctrl is not None:
                 self.bam_ctrl.update()
             mujoco.mj_step(self.model, self.data)
+            if on_substep is not None:
+                on_substep(self.model, self.data)
         if self._run_stop is not None:
             v = self.data.qvel[self._trunk_qvel_adr:self._trunk_qvel_adr + 2]
             self._run_stop.advance(np.linalg.norm(v))

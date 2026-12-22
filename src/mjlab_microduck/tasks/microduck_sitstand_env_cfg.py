@@ -162,6 +162,11 @@ ENABLE_SEATED_FALLBACK_HARDENING = True
 SEATED_HEAD_JERK_INTERVAL_S = (0.3, 0.8)
 SEATED_TIP_INTERVAL_S       = (3.0, 6.0)
 
+# Level v2 only. HEAD_BODY_NAMES also matches a hip link for historical DR.
+LISTENING_CONTACT_BODIES = ("neck", "neck_pitch", "yaw_roll_motion", "jaw_soft")
+LISTENING_HEAD_GROUND_WEIGHT = -6.0
+LISTENING_HEAD_TILT_WEIGHT = -1.0
+
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp import dr
 from mjlab.envs.mdp.actions import JointPositionActionCfg
@@ -999,6 +1004,34 @@ def make_microduck_sitstand_level_env_cfg(play: bool = False) -> ManagerBasedRlE
     return cfg
 
 
+def make_microduck_sitstand_level_v2_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    """Discourage the head-first sit observed even with a level final pose."""
+    cfg = make_microduck_sitstand_level_env_cfg(play=play)
+    sensor = ContactSensorCfg(
+        name="head_ground_contact",
+        primary=ContactMatch(
+            mode="body", pattern=rf"^({'|'.join(LISTENING_CONTACT_BODIES)})$", entity="robot",
+        ),
+        secondary=ContactMatch(mode="body", pattern="terrain"),
+        fields=("found",),
+        reduce="none",
+        num_slots=1,
+    )
+    cfg.scene.sensors = (*cfg.scene.sensors, sensor)
+    # Both feet can be off the ground during impact. A tripod gate would miss it.
+    cfg.rewards["head_ground"] = RewardTermCfg(
+        func=microduck_mdp.v4_stand_head_contact_cost,
+        weight=LISTENING_HEAD_GROUND_WEIGHT,
+        params={"sensor_name": sensor.name},
+    )
+    cfg.rewards["head_tilt"] = RewardTermCfg(
+        func=microduck_mdp.listening_head_tilt_cost,
+        weight=LISTENING_HEAD_TILT_WEIGHT,
+        params={"free_deg": 8.0, "unit_deg": 45.0},
+    )
+    return cfg
+
+
 # ── RL runner config ──────────────────────────────────────────────────────────
 
 MicroduckSitStandRlCfg = RslRlOnPolicyRunnerCfg(
@@ -1044,3 +1077,7 @@ MicroduckSitStandLevelRlCfg = deepcopy(MicroduckSitStandRlCfg)
 MicroduckSitStandLevelRlCfg.experiment_name = "microduck_sitstand_level"
 MicroduckSitStandLevelRlCfg.run_name = "microduck_sitstand_level"
 MicroduckSitStandLevelRlCfg.max_iterations = 3000
+
+MicroduckSitStandLevelV2RlCfg = deepcopy(MicroduckSitStandLevelRlCfg)
+MicroduckSitStandLevelV2RlCfg.experiment_name = "microduck_sitstand_level_v2"
+MicroduckSitStandLevelV2RlCfg.run_name = "microduck_sitstand_level_v2"

@@ -7998,12 +7998,34 @@ def _posture_height(
     return target_z, z
 
 
+def _listening_level_requested(env: ManagerBasedRlEnv) -> torch.Tensor:
+    head = env.command_manager.get_command("head_pose")
+    return (head[:, 0] == 0) & (head[:, 1] == 0) & (head[:, 3] == 0)
+
+
+def listening_head_tilt_cost(
+    env: ManagerBasedRlEnv, free_deg: float = 8.0, unit_deg: float = 45.0,
+) -> torch.Tensor:
+    """Nonnegative tilt cost throughout sit/stand, including unsupported phases.
+
+    Angle is measured on the head's up axis so it keeps increasing past a
+    vertical dive. Never pay a positive bonus for refusing to move. Explicit
+    pitch/roll commands still have to satisfy the separate floor contact cost.
+    """
+    if not 0 <= free_deg < unit_deg <= 180:
+        raise ValueError("Expected 0 <= free_deg < unit_deg <= 180")
+    free = math.cos(math.radians(free_deg))
+    unit = math.cos(math.radians(unit_deg))
+    up = _head_up_cosine(env).nan_to_num(nan=-1.0)
+    cost = (free - up).clamp_min(0.0) / (free - unit)
+    return torch.where(_listening_level_requested(env), cost, 0.0)
+
+
 def level_head_listening(
     env: ManagerBasedRlEnv, command_name: str, sit_z: float, stand_z: float,
 ) -> torch.Tensor:
     """World-level gaze at the requested rest posture, including yaw-only turns."""
-    head = env.command_manager.get_command("head_pose")
-    level_requested = (head[:, 0] == 0) & (head[:, 1] == 0) & (head[:, 3] == 0)
+    level_requested = _listening_level_requested(env)
     posture = env.command_manager.get_command(command_name)[:, 0]
     at_end = (_posture_blend(env, command_name) - posture).abs() < 1e-4
     target, height = _posture_height(env, command_name, sit_z, stand_z)

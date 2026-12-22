@@ -200,6 +200,15 @@ def test_unassisted_stop_keeps_zero_twist_and_counts_physics_ticks_only(ip, time
     assert p.current_policy == "standing" and not p.command.any()
 
 
+def test_observer_reads_each_completed_substep_without_advancing_the_clock(ip, timed_policy, monkeypatch):
+    p = timed_policy
+    p.bam_ctrl, p.model = None, object()
+    events = []
+    monkeypatch.setattr(ip.mujoco, "mj_step", lambda *_: events.append("step"))
+    p.step_physics(on_substep=lambda m, d: events.append((m is p.model, d is p.data)))
+    assert events == ["step", (True, True)] * ip.DECIMATION
+
+
 def test_timed_braking_is_cancelled_by_forward_motion_and_reset(timed_policy):
     p = timed_policy
     for speed, run, expected in [(.35, False, "walking"), (.50, True, "running")]:

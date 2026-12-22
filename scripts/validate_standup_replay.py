@@ -281,10 +281,10 @@ class StandupReplay:
             "valid": valid,
         }
 
-    def _step(self) -> None:
+    def _step(self, *, on_substep=None) -> None:
         action = self.policy.infer()
         self.policy.apply_action(action)
-        self.policy.step_physics()
+        self.policy.step_physics(on_substep=on_substep)
 
     def run_case(self, case: ReplayCase) -> dict[str, Any]:
         self.reset()
