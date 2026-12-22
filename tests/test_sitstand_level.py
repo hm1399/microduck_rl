@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 import torch
 from mjlab.tasks.registry import list_tasks
 
-from mjlab_microduck.skill_contract import OBS
+from mjlab_microduck.skill_contract import COMMANDS, OBS
 from mjlab_microduck.tasks import mdp
 from mjlab_microduck.tasks.microduck_sitstand_env_cfg import (
     MicroduckSitStandLevelRlCfg, MicroduckSitStandRlCfg, SIT_Z, STAND_Z,
@@ -25,7 +25,13 @@ def test_separate_task_preserves_sitstand_and_control_contract():
         assert cfg.rewards["level_head_listening"].weight == 1.0
         assert cfg.rewards["neck_strain_leaned"].weight < 0
         assert tuple(cfg.observations["actor"].terms) == OBS
-        assert cfg.observations["actor"].terms["body_command"].params["dim"] == 6
+        assert tuple(cfg.commands) == COMMANDS
+        body = cfg.commands["body_pose"].build(NS(num_envs=4, device="cpu"))
+        body._resample_command(torch.arange(4))
+        assert body.command.shape == (4, 6) and not body.command.any()
+        for group in ("actor", "critic"):
+            assert cfg.observations[group].terms["body_command"].params == {"command_name": "body_pose"}
+            assert base.observations[group].terms["body_command"].params == {"dim": 6}
         assert "expand_bam_friction_fields" in cfg.events and "nan_state" in cfg.terminations
         assert cfg.commands["twist"].ramp_s == 2
         assert cfg.commands["head_pose"].zero_command_prob == 0.5

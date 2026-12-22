@@ -981,6 +981,16 @@ def make_microduck_sitstand_level_env_cfg(play: bool = False) -> ManagerBasedRlE
         ranges=head.ranges,
         zero_command_prob=0.5,
     )
+    # The exporter lists active commands. Anonymous padding alone would omit
+    # body_pose from the metadata and prevent verified session loading.
+    cfg.commands["body_pose"] = microduck_mdp.UniformPoseCommandCfg(
+        resampling_time_range=head.resampling_time_range,
+        ranges=((0.0, 0.0),) * 6,
+    )
+    for group in ("actor", "critic"):
+        cfg.observations[group].terms["body_command"] = ObservationTermCfg(
+            func=mdp.generated_commands, params={"command_name": "body_pose"},
+        )
     cfg.rewards["level_head_listening"] = RewardTermCfg(
         func=microduck_mdp.level_head_listening,
         weight=1.0,

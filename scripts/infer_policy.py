@@ -635,7 +635,9 @@ class PolicyInference:
             # else standing/old-sit/ground_pick: leave twist 0 (ground_pick
             # writes its phase encoding later)
             cmd[3:7]  = self.head_offset
-            cmd[7:13] = self.body_cmd  # [x, y, z, roll, pitch, yaw]
+            # SitStand only saw six zeros, including during a commanded rise.
+            if not (self.current_policy == "sit" and self.is_sitstand):
+                cmd[7:13] = self.body_cmd  # [x, y, z, roll, pitch, yaw]
             self.command = cmd
             return
 

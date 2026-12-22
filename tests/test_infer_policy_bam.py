@@ -121,6 +121,22 @@ def motion_policy(ip):
     return policy
 
 
+def test_sitstand_never_inherits_locomotion_commands(motion_policy):
+    p = motion_policy
+    p.current_policy = "sit"
+    p.is_sitstand = True
+    p.vel_cmd = np.array([0.5, 0., 0.])
+    p.head_offset[2] = .35
+    p.body_cmd[:] = .03
+    for seated in (True, False):
+        p.sit_mode = seated
+        p._update_command()
+        np.testing.assert_allclose(p.command, [float(seated), 0, 0, 0, 0, .35, 0] + [0] * 6)
+    p.current_policy = "walking"
+    p._update_command()
+    np.testing.assert_allclose(p.command[7:], p.body_cmd)
+
+
 def test_run_switch_and_recovery_priority(motion_policy):
     policy = motion_policy
     policy.set_vel_cmd(0.3)
