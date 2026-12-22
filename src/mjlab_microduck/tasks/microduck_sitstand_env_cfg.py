@@ -972,6 +972,23 @@ def make_microduck_sitstand_env_cfg(
     return cfg
 
 
+def make_microduck_sitstand_level_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    """Flat sit/stand with world-level gaze at rest and during sideways looks."""
+    cfg = make_microduck_sitstand_env_cfg(play=play)
+    head = cfg.commands["head_pose"]
+    cfg.commands["head_pose"] = microduck_mdp.ListeningHeadCommandCfg(
+        resampling_time_range=head.resampling_time_range,
+        ranges=head.ranges,
+        zero_command_prob=0.5,
+    )
+    cfg.rewards["level_head_listening"] = RewardTermCfg(
+        func=microduck_mdp.level_head_listening,
+        weight=1.0,
+        params={"command_name": "twist", "sit_z": SIT_Z, "stand_z": STAND_Z},
+    )
+    return cfg
+
+
 # ── RL runner config ──────────────────────────────────────────────────────────
 
 MicroduckSitStandRlCfg = RslRlOnPolicyRunnerCfg(
@@ -1012,3 +1029,8 @@ MicroduckSitStandRlCfg = RslRlOnPolicyRunnerCfg(
     num_steps_per_env=24,
     max_iterations=15_000,
 )
+
+MicroduckSitStandLevelRlCfg = deepcopy(MicroduckSitStandRlCfg)
+MicroduckSitStandLevelRlCfg.experiment_name = "microduck_sitstand_level"
+MicroduckSitStandLevelRlCfg.run_name = "microduck_sitstand_level"
+MicroduckSitStandLevelRlCfg.max_iterations = 3000

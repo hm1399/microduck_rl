@@ -78,6 +78,7 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | `v6.11-FaceUpStand` | flat | Rear-tilt recovery from the original v6 checkpoint. Recovery time scores zero at 3 s, with quadratic early credit and increasing late cost. The longest uninterrupted stand earns up to 8 points over 5 s. |
 | `v6-StandUp` / `v6-StandUp-Rough` | flat/rough | Broad randomized standing/sitting/fallen starts, progressively widened during training |
 | `Mjlab-SitStand-{Flat,Rough}-MicroDuck` | flat/rough | Commanded sit ↔ stand in one policy, gently, head commandable |
+| `Mjlab-SitStand-Level-Flat-MicroDuck` | flat | Independent sit/stand experiment. Rewards world-level gaze at rest, with neutral, yaw-only and full head commands. Use `--sitstand` and `--new-cmd-obs` for standalone replay. |
 | `Mjlab-GroundPick-{Flat,Rough}-MicroDuck` | flat/rough | Crouch and touch the ground with the mouth tip, return to stand |
 | `Mjlab-BallKick-Flat-MicroDuck` | flat | Kick a 70 mm / 15 g ball forward (actor is ball-blind) |
 | `Mjlab-Roulade-Flat-MicroDuck` | flat | Forward roll over the head, land back on the feet |

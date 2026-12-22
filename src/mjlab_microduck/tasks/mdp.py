@@ -5821,6 +5821,24 @@ class UniformPoseCommandCfg(CommandTermCfg):
         return UniformPoseCommand(self, env)
 
 
+class ListeningHeadCommand(UniformPoseCommand):
+    """Split non-neutral head commands between looking sideways and full poses."""
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        super()._resample_command(env_ids)
+        # Keep the yaw drawn from the live curriculum. A neutral draw stays zero.
+        yaw_only = torch.rand(len(env_ids), device=self.device) < 0.5
+        ids = env_ids[yaw_only]
+        self._command[ids, :2] = 0.0
+        self._command[ids, 3] = 0.0
+
+
+@dataclass(kw_only=True)
+class ListeningHeadCommandCfg(UniformPoseCommandCfg):
+    def build(self, env: ManagerBasedRlEnv) -> ListeningHeadCommand:
+        return ListeningHeadCommand(self, env)
+
+
 class StandingGatedPoseCommand(UniformPoseCommand):
     """UniformPoseCommand that is only ACTIVE while the twist command is standing.
 
@@ -7978,6 +7996,21 @@ def _posture_height(
         asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
     )
     return target_z, z
+
+
+def level_head_listening(
+    env: ManagerBasedRlEnv, command_name: str, sit_z: float, stand_z: float,
+) -> torch.Tensor:
+    """World-level gaze at the requested rest posture, including yaw-only turns."""
+    head = env.command_manager.get_command("head_pose")
+    level_requested = (head[:, 0] == 0) & (head[:, 1] == 0) & (head[:, 3] == 0)
+    posture = env.command_manager.get_command(command_name)[:, 0]
+    at_end = (_posture_blend(env, command_name) - posture).abs() < 1e-4
+    target, height = _posture_height(env, command_name, sit_z, stand_z)
+    upright = -env.scene["robot"].data.projected_gravity_b[:, 2] >= math.cos(math.radians(15))
+    ready = level_requested & at_end & upright & ((height - target).abs() <= 0.012)
+    score = torch.exp((_head_up_cosine(env) - 1.) / (1. - math.cos(math.radians(10))))
+    return torch.where(ready, score.nan_to_num(), 0.)
 
 
 def posture_pose_match(
