@@ -7998,6 +7998,64 @@ def _posture_height(
     return target_z, z
 
 
+def posture_progress(
+    env: ManagerBasedRlEnv,
+    command_name: str,
+    sit_z: float,
+    stand_z: float,
+    seated_knees: dict[int, float],
+    sensor_name: str,
+    max_descent_speed: float,
+    max_rise_speed: float,
+) -> torch.Tensor:
+    """Signed change in the least complete component of a sit or a rise.
+
+    Measure both frames against the current ramp limit. A command flip, the
+    passing of time and holding an early landing must all pay zero. Keep
+    both directions so a flip never subtracts unlike poses. RewardManager
+    multiplies by dt, hence a matched full transition integrates to one.
+    """
+    asset = env.scene["robot"]
+    z = asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+    joints = _servo_joint_pos(env, asset)
+    home = _servo_default_joint_pos(env, asset)
+    fractions = [(stand_z - z) / (stand_z - sit_z)]
+    for i, seated in seated_knees.items():
+        fractions.append((joints[:, i] - home[:, i]) / (seated - home[:, i]))
+    folded = torch.stack(fractions, dim=1).clamp(0., 1.)
+    # Fade out between the benchmark's stable and fallen trunk angles.
+    up = -asset.data.projected_gravity_b[:, 2]
+    full, fallen = math.cos(math.radians(15)), math.cos(math.radians(40))
+    upright = ((up - fallen) / (full - fallen)).clamp(0., 1.)
+    sit = torch.minimum(folded.amin(dim=1), upright)
+    stand = torch.minimum(1. - folded.amax(dim=1), upright)
+    progress = torch.stack((stand, sit), dim=1)
+    previous = getattr(env, "_posture_progress_prev", progress)
+    env._posture_progress_prev = progress
+
+    requested = env.command_manager.get_command(command_name)[:, 0] > .5
+    alpha = _posture_blend(env, command_name)
+    limit = torch.where(requested, alpha, 1. - alpha)
+    now = torch.where(requested, sit, stand)
+    before = torch.where(requested, previous[:, 1], previous[:, 0])
+    delta = torch.minimum(now, limit) - torch.minimum(before, limit)
+    # A late crash can cross most of the ramp in one tick. Limit credit at
+    # the task's speed caps. Keep the full debit so bouncing cannot profit.
+    speed = torch.where(requested, max_descent_speed, max_rise_speed)
+    delta = torch.minimum(delta, speed * env.step_dt / (stand_z - sit_z))
+    # Even after the impact, completing the same move must pay no bonus.
+    touching = _sensor_any_contact(env, sensor_name)
+    if touching is None:
+        raise ValueError(f"Missing posture contact sensor: {sensor_name}")
+    fresh = env.episode_length_buf <= 1
+    same_command = requested == getattr(env, "_progress_sit_requested", requested)
+    hit = touching | (same_command & ~fresh & getattr(env, "_progress_head_hit", touching))
+    env._progress_sit_requested = requested
+    env._progress_head_hit = hit
+    delta = torch.where(hit, delta.clamp_max(0.), delta)
+    return torch.where(fresh, 0., delta.nan_to_num()) / env.step_dt
+
+
 def _listening_level_requested(env: ManagerBasedRlEnv) -> torch.Tensor:
     head = env.command_manager.get_command("head_pose")
     return (head[:, 0] == 0) & (head[:, 1] == 0) & (head[:, 3] == 0)

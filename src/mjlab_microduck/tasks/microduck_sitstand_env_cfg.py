@@ -162,10 +162,11 @@ ENABLE_SEATED_FALLBACK_HARDENING = True
 SEATED_HEAD_JERK_INTERVAL_S = (0.3, 0.8)
 SEATED_TIP_INTERVAL_S       = (3.0, 6.0)
 
-# Level v2 only. HEAD_BODY_NAMES also matches a hip link for historical DR.
+# Level v2 and later. HEAD_BODY_NAMES also matches a hip link for historical DR.
 LISTENING_CONTACT_BODIES = ("neck", "neck_pitch", "yaw_roll_motion", "jaw_soft")
 LISTENING_HEAD_GROUND_WEIGHT = -6.0
 LISTENING_HEAD_TILT_WEIGHT = -1.0
+LISTENING_PROGRESS_WEIGHT = 6.0
 
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp import dr
@@ -188,6 +189,7 @@ from mjlab.tasks.velocity.velocity_env_cfg import make_velocity_env_cfg
 from mjlab.utils.noise import UniformNoiseCfg as Unoise
 
 from mjlab_microduck.robot.microduck_constants import MICRODUCK_STANDUP_ROBOT_CFG
+from mjlab_microduck.skill_contract import JOINTS
 from mjlab_microduck.tasks import mdp as microduck_mdp
 from mjlab_microduck.tasks.microduck_velocity_env_cfg import (
     MICRODUCK_ROUGH_TERRAINS_CFG,
@@ -1032,6 +1034,23 @@ def make_microduck_sitstand_level_v2_env_cfg(play: bool = False) -> ManagerBased
     return cfg
 
 
+def make_microduck_sitstand_level_v3_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    """Keep v2's contact costs and reward actual two-way posture changes."""
+    cfg = make_microduck_sitstand_level_v2_env_cfg(play=play)
+    knees = [JOINTS.index(name) for name in ("left_knee", "right_knee")]
+    cfg.rewards["posture_progress"] = RewardTermCfg(
+        func=microduck_mdp.posture_progress,
+        weight=LISTENING_PROGRESS_WEIGHT,
+        params={
+            "command_name": "twist", "sit_z": SIT_Z, "stand_z": STAND_Z,
+            "seated_knees": {i: SITTING_TARGET_OVERRIDES[i] for i in knees},
+            "sensor_name": cfg.rewards["head_ground"].params["sensor_name"],
+            "max_descent_speed": MAX_DESCENT_SPEED, "max_rise_speed": MAX_RISE_SPEED,
+        },
+    )
+    return cfg
+
+
 # ── RL runner config ──────────────────────────────────────────────────────────
 
 MicroduckSitStandRlCfg = RslRlOnPolicyRunnerCfg(
@@ -1081,3 +1100,7 @@ MicroduckSitStandLevelRlCfg.max_iterations = 3000
 MicroduckSitStandLevelV2RlCfg = deepcopy(MicroduckSitStandLevelRlCfg)
 MicroduckSitStandLevelV2RlCfg.experiment_name = "microduck_sitstand_level_v2"
 MicroduckSitStandLevelV2RlCfg.run_name = "microduck_sitstand_level_v2"
+
+MicroduckSitStandLevelV3RlCfg = deepcopy(MicroduckSitStandLevelV2RlCfg)
+MicroduckSitStandLevelV3RlCfg.experiment_name = "microduck_sitstand_level_v3"
+MicroduckSitStandLevelV3RlCfg.run_name = "microduck_sitstand_level_v3"

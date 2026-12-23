@@ -80,6 +80,7 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | `Mjlab-SitStand-{Flat,Rough}-MicroDuck` | flat/rough | Commanded sit ↔ stand in one policy, gently, head commandable |
 | `Mjlab-SitStand-Level-Flat-MicroDuck` | flat | Independent sit/stand experiment. Rewards world-level gaze at rest, with neutral, yaw-only and full head commands. Use `--sitstand` and `--new-cmd-obs` for standalone replay. |
 | `Mjlab-SitStand-Level-V2-Flat-MicroDuck` | flat | Same 61→14 interface and listening curriculum. Penalizes head-ground contact in every posture and excessive uncommanded head tilt throughout transitions. Check the descent and rise even if the final posture is level. |
+| `Mjlab-SitStand-Level-V3-Flat-MicroDuck` | flat | Retains v2 and scores signed progress of trunk height and both knees toward the moving target. Verify that each rise begins seated and each descent begins standing. |
 | `Mjlab-GroundPick-{Flat,Rough}-MicroDuck` | flat/rough | Crouch and touch the ground with the mouth tip, return to stand |
 | `Mjlab-BallKick-Flat-MicroDuck` | flat | Kick a 70 mm / 15 g ball forward (actor is ball-blind) |
 | `Mjlab-Roulade-Flat-MicroDuck` | flat | Forward roll over the head, land back on the feet |
