@@ -11,10 +11,11 @@ import mjlab_microduck.tasks  # noqa: F401
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA runtime")
-def test_mixed_takeovers_on_gpu():
+@pytest.mark.parametrize("task", ["Mjlab-Run-Handoff-Flat-MicroDuck", "Mjlab-Run-Line-Flat-MicroDuck"])
+def test_mixed_takeovers_on_gpu(task):
     if not Path(os.environ.get("MICRODUCK_WALK_BANK", "build/walk_starts.npz")).is_file():
         pytest.skip("collect_walk_starts.py must run first")
-    cfg = load_env_cfg("Mjlab-Run-Handoff-Flat-MicroDuck")
+    cfg = load_env_cfg(task)
     cfg.scene.num_envs = 64
     env = ManagerBasedRlEnv(cfg=cfg, device="cuda:0")
     try:

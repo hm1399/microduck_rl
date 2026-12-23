@@ -6832,6 +6832,18 @@ def straight_run_progress(env: ManagerBasedRlEnv, width_deg: float = 18.) -> tor
     return torch.where(good, (aligned * forward * tracking).nan_to_num(), 0.)
 
 
+def straight_run_precision(env: ManagerBasedRlEnv, width_deg: float = 4.) -> torch.Tensor:
+    """Reward sustained alignment only while making upright, forward progress."""
+    if not 0. < width_deg <= 90.:
+        raise ValueError("Invalid straight-run precision width")
+    term = env.command_manager.get_term("twist")
+    heading = env.scene[_DEFAULT_ASSET_CFG.name].data.heading_w
+    error = term.next_residual(heading).square().sum(dim=-1)
+    chord_sq = 4. * math.sin(math.radians(width_deg) / 2.) ** 2
+    precision = torch.exp(-error / chord_sq)
+    return (straight_run_progress(env) * precision).nan_to_num()
+
+
 def head_ground_contact_near_standing(
     env: ManagerBasedRlEnv,
     sensor_name: str = "head_ground_contact",

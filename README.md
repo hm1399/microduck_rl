@@ -87,6 +87,7 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | `Mjlab-Roulade-Flat-MicroDuck` | flat | Forward roll over the head, land back on the feet |
 | `Mjlab-Run-Level-Flat-MicroDuck` | flat | Run-Sym v1 warm start, neutral-gaze world head leveling at 0.50 m/s and 0.42 m/s turns. Evaluate without `--level-run-head`. |
 | `Mjlab-Run-Handoff-Flat-MicroDuck` | groundcontact | Run-Level warm start. Half of resets sample single-support walking states. Reward level gaze and original-heading progress during straight runs. |
+| `Mjlab-Run-Line-Flat-MicroDuck` | groundcontact | Run-Handoff 750 warm start. Adds a precision reward for sustained forward alignment. Keeps the same observation and action layout. |
 | `Mjlab-Velocity-Flat-MicroDuck-Rollers` | flat | Roller-skate velocity tracking (passive wheels under the feet) |
 | `Mjlab-Velocity-Swizzle-MicroDuck` | flat | Classic symmetric swizzle skating |
 | `Mjlab-RollerCrouch-Flat-MicroDuck` | flat | Crouch while gliding on rollers |
@@ -130,12 +131,12 @@ include this compensation.
 
 ### Walking takeovers and skill checks
 
-On the GPU training VM, generate the walking bank before constructing a Run-Handoff
+Generate the walking bank before constructing a Run-Handoff or Run-Line
 training environment. Play and export work independently of this bank.
 
 ```bash
 uv run scripts/collect_walk_starts.py --walking walk.onnx
-uv run --with pytest python -m pytest tests/test_skill_handoff.py tests/test_handoff_cuda.py
+uv run --with pytest python -m pytest tests/test_skill_handoff.py tests/test_handoff_cuda.py tests/test_run_line.py
 uv run scripts/validate_skill_chain.py --walking walk.onnx --standing stand.onnx \
     --running run.onnx --json build/chain.json
 ```

@@ -128,3 +128,55 @@ def make_handoff_env_cfg(play=False):
 
 HandoffRlCfg = deepcopy(MicroduckRunLevelRlCfg)
 HandoffRlCfg.experiment_name = HandoffRlCfg.run_name = "microduck_run_handoff"
+
+
+class RunLineCommand(WalkHandoffCommand):
+    """Remember recent direction for scoring only. No change to the policy input."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.heading_residual = torch.zeros((env.num_envs, 2), device=self.device)
+
+    def reset(self, env_ids):
+        info = super().reset(env_ids)
+        self.heading_residual[env_ids] = 0.
+        return info
+
+    def next_residual(self, heading):
+        # Average the two Cartesian components, so crossing ±pi cannot produce
+        # a false zero error. At 50 Hz this gives about 0.15 s of history.
+        delta = heading - self.start_heading
+        current = torch.stack((delta.cos() - 1., delta.sin()), dim=-1)
+        return torch.lerp(self.heading_residual, current, .125)
+
+    def _update_command(self):
+        # mjlab evaluates rewards before command updates. Commit the sample only
+        # here, so reading a reward more than once cannot advance the history.
+        previous = self.straight.clone()
+        super()._update_command()
+        keep = (previous & self.straight).unsqueeze(1)
+        value = self.next_residual(self.robot.data.heading_w)
+        self.heading_residual.copy_(torch.where(keep, value, 0.))
+
+
+@dataclass(kw_only=True)
+class RunLineCommandCfg(WalkHandoffCommandCfg):
+    def build(self, env):
+        if not 0 < self.walk_fraction < 1:
+            raise ValueError("Keep both ordinary and walking resets")
+        return RunLineCommand(self, env)
+
+
+def make_run_line_env_cfg(play=False):
+    """Isolate sustained heading precision from the original Run-Handoff task."""
+    cfg = make_handoff_env_cfg(play=play)
+    if not play:
+        cfg.commands["twist"] = RunLineCommandCfg(**vars(cfg.commands["twist"]))
+        cfg.rewards["straight_run_precision"] = RewardTermCfg(
+            func=mdp.straight_run_precision, weight=1.25, params={"width_deg": 4.},
+        )
+    return cfg
+
+
+RunLineRlCfg = deepcopy(HandoffRlCfg)
+RunLineRlCfg.experiment_name = RunLineRlCfg.run_name = "microduck_run_line"
