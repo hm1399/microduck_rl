@@ -167,6 +167,11 @@ LISTENING_CONTACT_BODIES = ("neck", "neck_pitch", "yaw_roll_motion", "jaw_soft")
 LISTENING_HEAD_GROUND_WEIGHT = -6.0
 LISTENING_HEAD_TILT_WEIGHT = -1.0
 LISTENING_PROGRESS_WEIGHT = 6.0
+# Level v5: qpos-side margin inside hard XML stops on the 10 leg joints
+# (±16° free inside ±22° hip_roll; ±84° free inside ±90° knee vs ±77.3° SIT).
+LISTENING_LEG_LIMIT_MARGIN = 0.105
+LISTENING_LEG_LIMIT_WEIGHT = -10.0
+_LISTENING_LEG_JOINT_PATTERN = r"^(left|right)_(hip_yaw|hip_roll|hip_pitch|knee|ankle)$"
 
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp import dr
@@ -1063,6 +1068,23 @@ def make_microduck_sitstand_level_v4_env_cfg(play: bool = False) -> ManagerBased
     return cfg
 
 
+def make_microduck_sitstand_level_v5_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    """Keep v4's knee tracking and penalize leg joints approaching hard XML limits."""
+    cfg = make_microduck_sitstand_level_v4_env_cfg(play=play)
+    # v4 passed 60/60 dev, 40/40 stress (3 & 4 rad/s) and 60/60 holdout on original
+    # criteria, but parked both hip_roll joints past ±22° while seated. Penalize
+    # actual leg qpos inside a 6° interior band (zero across HOME, SIT and crouch).
+    cfg.rewards["leg_limit_proximity"] = RewardTermCfg(
+        func=microduck_mdp.joint_pos_limit_proximity,
+        weight=LISTENING_LEG_LIMIT_WEIGHT,
+        params={
+            "asset_cfg": SceneEntityCfg("robot", joint_names=(_LISTENING_LEG_JOINT_PATTERN,)),
+            "margin": LISTENING_LEG_LIMIT_MARGIN,
+        },
+    )
+    return cfg
+
+
 # ── RL runner config ──────────────────────────────────────────────────────────
 
 MicroduckSitStandRlCfg = RslRlOnPolicyRunnerCfg(
@@ -1120,3 +1142,7 @@ MicroduckSitStandLevelV3RlCfg.run_name = "microduck_sitstand_level_v3"
 MicroduckSitStandLevelV4RlCfg = deepcopy(MicroduckSitStandLevelV3RlCfg)
 MicroduckSitStandLevelV4RlCfg.experiment_name = "microduck_sitstand_level_v4"
 MicroduckSitStandLevelV4RlCfg.run_name = "microduck_sitstand_level_v4"
+
+MicroduckSitStandLevelV5RlCfg = deepcopy(MicroduckSitStandLevelV4RlCfg)
+MicroduckSitStandLevelV5RlCfg.experiment_name = "microduck_sitstand_level_v5"
+MicroduckSitStandLevelV5RlCfg.run_name = "microduck_sitstand_level_v5"

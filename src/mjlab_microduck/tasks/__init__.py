@@ -128,11 +128,13 @@ from .microduck_sitstand_env_cfg import (
     make_microduck_sitstand_level_v2_env_cfg,
     make_microduck_sitstand_level_v3_env_cfg,
     make_microduck_sitstand_level_v4_env_cfg,
+    make_microduck_sitstand_level_v5_env_cfg,
     MicroduckSitStandRlCfg,
     MicroduckSitStandLevelRlCfg,
     MicroduckSitStandLevelV2RlCfg,
     MicroduckSitStandLevelV3RlCfg,
     MicroduckSitStandLevelV4RlCfg,
+    MicroduckSitStandLevelV5RlCfg,
 )
 from .microduck_velocity_rollers_env_cfg import (
     make_microduck_velocity_rollers_env_cfg,
@@ -516,6 +518,14 @@ register_mjlab_task(
     env_cfg=make_microduck_sitstand_level_v4_env_cfg(),
     play_env_cfg=make_microduck_sitstand_level_v4_env_cfg(play=True),
     rl_cfg=MicroduckSitStandLevelV4RlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-SitStand-Level-V5-Flat-MicroDuck",
+    env_cfg=make_microduck_sitstand_level_v5_env_cfg(),
+    play_env_cfg=make_microduck_sitstand_level_v5_env_cfg(play=True),
+    rl_cfg=MicroduckSitStandLevelV5RlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
