@@ -198,6 +198,8 @@ from mjlab_microduck.tasks.microduck_velocity_env_cfg import (
 )
 from mjlab_microduck.tasks.symmetry import PpoWithSymmetryCfg, SYMMETRY_CFG
 
+_LISTENING_KNEES = tuple(JOINTS.index(name) for name in ("left_knee", "right_knee"))
+
 
 def make_microduck_sitstand_env_cfg(
     play: bool = False,
@@ -1037,17 +1039,27 @@ def make_microduck_sitstand_level_v2_env_cfg(play: bool = False) -> ManagerBased
 def make_microduck_sitstand_level_v3_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     """Keep v2's contact costs and reward actual two-way posture changes."""
     cfg = make_microduck_sitstand_level_v2_env_cfg(play=play)
-    knees = [JOINTS.index(name) for name in ("left_knee", "right_knee")]
     cfg.rewards["posture_progress"] = RewardTermCfg(
         func=microduck_mdp.posture_progress,
         weight=LISTENING_PROGRESS_WEIGHT,
         params={
             "command_name": "twist", "sit_z": SIT_Z, "stand_z": STAND_Z,
-            "seated_knees": {i: SITTING_TARGET_OVERRIDES[i] for i in knees},
+            "seated_knees": {i: SITTING_TARGET_OVERRIDES[i] for i in _LISTENING_KNEES},
             "sensor_name": cfg.rewards["head_ground"].params["sensor_name"],
             "max_descent_speed": MAX_DESCENT_SPEED, "max_rise_speed": MAX_RISE_SPEED,
         },
     )
+    return cfg
+
+
+def make_microduck_sitstand_level_v4_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    """Track both knees while leaving hips and ankles free to balance the descent."""
+    cfg = make_microduck_sitstand_level_v3_env_cfg(play=play)
+    # The linearly blended hip and ankle angles lift the heels or toes
+    # during the ramp. Averaging over ten joints also pays a standing duck
+    # for barely moving. Keep posture_composite on the full leg pose.
+    for name in ("posture_pose_legs", "posture_pose_l1"):
+        cfg.rewards[name].params["joint_indices"] = list(_LISTENING_KNEES)
     return cfg
 
 
@@ -1104,3 +1116,7 @@ MicroduckSitStandLevelV2RlCfg.run_name = "microduck_sitstand_level_v2"
 MicroduckSitStandLevelV3RlCfg = deepcopy(MicroduckSitStandLevelV2RlCfg)
 MicroduckSitStandLevelV3RlCfg.experiment_name = "microduck_sitstand_level_v3"
 MicroduckSitStandLevelV3RlCfg.run_name = "microduck_sitstand_level_v3"
+
+MicroduckSitStandLevelV4RlCfg = deepcopy(MicroduckSitStandLevelV3RlCfg)
+MicroduckSitStandLevelV4RlCfg.experiment_name = "microduck_sitstand_level_v4"
+MicroduckSitStandLevelV4RlCfg.run_name = "microduck_sitstand_level_v4"
