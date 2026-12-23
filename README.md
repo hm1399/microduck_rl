@@ -52,6 +52,18 @@ uv run train Mjlab-Velocity-Flat-MicroDuck --env.scene.num-envs 4096 \
     --agent.run-name resume --agent.load-checkpoint model_29999.pt --agent.resume True
 ```
 
+For managed Colab runs the workspace launcher supplies
+`MICRODUCK_TRAINING_SEGMENT` to `MicroduckOnPolicyRunner`. This internal
+single-device setting records the overall update target, the previous saved
+index, a monotonic deadline and a local receipt path. The launcher passes only
+the remaining updates to `learn`. A saved `model_1.pt` contains two completed
+updates, so the next index is 2. The runner checks the curriculum step counter
+and restores the optimizer's adaptive learning rate. It saves at the configured
+interval, after five minutes at the next update, and before a planned pause.
+The launcher verifies the private backup and release before another allocation.
+Active simulation episodes restart on the new runtime. Ordinary training
+without this setting keeps the original runner behaviour.
+
 No GPU? Add `--hf-jobs` to any train command to run it on Hugging Face Jobs
 instead of locally (see [scripts/hf/README.md](scripts/hf/README.md)).
 

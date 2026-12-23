@@ -8,9 +8,12 @@ maybe_submit_to_hf_jobs()
 
 from mjlab.tasks.registry import register_mjlab_task
 from mjlab.tasks.velocity.rl import VelocityOnPolicyRunner
+from mjlab_microduck.continuation import SegmentSaved, TrainingSegment
 
 
 class MicroduckOnPolicyRunner(VelocityOnPolicyRunner):
+    _segment = None
+
     def __init__(self, env, train_cfg: dict, log_dir=None, device="cpu", **kwargs):
         super().__init__(env, train_cfg, log_dir, device, **kwargs)
         # resolve_symmetry_config injects _env into train_cfg["algorithm"]["symmetry_cfg"]
@@ -21,6 +24,31 @@ class MicroduckOnPolicyRunner(VelocityOnPolicyRunner):
         sym = alg.get("symmetry_cfg") if isinstance(alg, dict) else None
         if isinstance(sym, dict) and "_env" in sym:
             alg["symmetry_cfg"] = {k: v for k, v in sym.items() if k != "_env"}
+
+    def learn(self, num_learning_iterations, init_at_random_ep_len=False):
+        import json
+        import os
+
+        raw = os.getenv("MICRODUCK_TRAINING_SEGMENT")
+        if not raw:
+            return super().learn(num_learning_iterations, init_at_random_ep_len)
+        segment = TrainingSegment(self, num_learning_iterations, json.loads(raw))
+        self._segment = segment
+        # Check the clock at each post-update boundary. The hook below
+        # retains the configured checkpoint interval for actual writes.
+        self.cfg["save_interval"] = 1
+        try:
+            super().learn(num_learning_iterations, init_at_random_ep_len)
+        except SegmentSaved:
+            self.logger.stop_logging_writer()
+        finally:
+            self.cfg["save_interval"] = segment.interval
+            self._segment = None
+
+    def save(self, path, infos=None):
+        if self._segment is None:
+            return super().save(path, infos)
+        self._segment.save(self, super().save, path, infos)
 
 
 from .microduck_velocity_env_cfg import (
