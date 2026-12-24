@@ -172,6 +172,9 @@ LISTENING_PROGRESS_WEIGHT = 6.0
 LISTENING_LEG_LIMIT_MARGIN = 0.105
 LISTENING_LEG_LIMIT_WEIGHT = -10.0
 _LISTENING_LEG_JOINT_PATTERN = r"^(left|right)_(hip_yaw|hip_roll|hip_pitch|knee|ankle)$"
+# Level v6: calibrate head_tilt unit_deg to the 25° acceptance gate (free_deg=8° unchanged,
+# 3.37× steeper gradient around 25° so latency rise pitch peaks stay inside 25°).
+LISTENING_HEAD_TILT_UNIT_DEG_V6 = 25.0
 
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp import dr
@@ -1085,6 +1088,17 @@ def make_microduck_sitstand_level_v5_env_cfg(play: bool = False) -> ManagerBased
     return cfg
 
 
+def make_microduck_sitstand_level_v6_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    """Keep v5's knee tracking and leg limit margin; tighten head_tilt to the 25° gate."""
+    cfg = make_microduck_sitstand_level_v5_env_cfg(play=play)
+    # v5 eliminated seated hip-roll pinning (0/360) and passed 30/30 nominal, but
+    # 13/30 latency rises peaked at 25.15°-27.03° (>25° gate) under unit_deg=45°
+    # (-0.297/step at 25°). Setting unit_deg=25° keeps <=8° penalty-free while
+    # scaling the tilt gradient 3.37x so 25° pays a full -1.0/step.
+    cfg.rewards["head_tilt"].params["unit_deg"] = LISTENING_HEAD_TILT_UNIT_DEG_V6
+    return cfg
+
+
 # ── RL runner config ──────────────────────────────────────────────────────────
 
 MicroduckSitStandRlCfg = RslRlOnPolicyRunnerCfg(
@@ -1146,3 +1160,7 @@ MicroduckSitStandLevelV4RlCfg.run_name = "microduck_sitstand_level_v4"
 MicroduckSitStandLevelV5RlCfg = deepcopy(MicroduckSitStandLevelV4RlCfg)
 MicroduckSitStandLevelV5RlCfg.experiment_name = "microduck_sitstand_level_v5"
 MicroduckSitStandLevelV5RlCfg.run_name = "microduck_sitstand_level_v5"
+
+MicroduckSitStandLevelV6RlCfg = deepcopy(MicroduckSitStandLevelV5RlCfg)
+MicroduckSitStandLevelV6RlCfg.experiment_name = "microduck_sitstand_level_v6"
+MicroduckSitStandLevelV6RlCfg.run_name = "microduck_sitstand_level_v6"
