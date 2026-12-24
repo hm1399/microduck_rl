@@ -1092,7 +1092,7 @@ def make_microduck_sitstand_level_v6_env_cfg(play: bool = False) -> ManagerBased
     """Keep v5's knee tracking and leg limit margin; tighten head_tilt to the 25° gate."""
     cfg = make_microduck_sitstand_level_v5_env_cfg(play=play)
     # v5 eliminated seated hip-roll pinning (0/360) and passed 30/30 nominal, but
-    # 13/30 latency rises peaked at 25.15°-27.03° (>25° gate) under unit_deg=45°
+    # 13/30 latency rises peaked at 25.06°–27.03° (>25° gate) under unit_deg=45°.
     # At 25° total tilt the weighted rate changes from -0.297 to -1.0.
     # With dt scaling at 50 Hz this contributes -0.00593 vs -0.020 per step.
     cfg.rewards["head_tilt"].params["unit_deg"] = LISTENING_HEAD_TILT_UNIT_DEG_V6
