@@ -180,3 +180,101 @@ def make_run_line_env_cfg(play=False):
 
 RunLineRlCfg = deepcopy(HandoffRlCfg)
 RunLineRlCfg.experiment_name = RunLineRlCfg.run_name = "microduck_run_line"
+
+
+class RunStopCommand(WalkHandoffCommand):
+    """Rehearse mid-stride 0.50 m/s -> zero-twist braking while keeping full straight runs."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.stop_countdown = torch.full((env.num_envs,), -1.0, device=self.device)
+        self.from_run_stop = torch.zeros(env.num_envs, dtype=torch.bool, device=self.device)
+
+    def _schedule_stop(self, env_ids: torch.Tensor) -> None:
+        if not len(env_ids):
+            return
+        self.stop_countdown[env_ids] = -1.0
+        self.from_run_stop[env_ids] = False
+        raw = self._raw_vel_command_b[env_ids]
+        straight_raw = (
+            (~self.is_standing_env[env_ids])
+            & (raw[:, 0] >= 0.40)
+            & (raw[:, 1].abs() < 0.015)
+            & (raw[:, 2].abs() < 0.03)
+        )
+        chosen = straight_raw & (torch.rand(len(env_ids), device=self.device) < self.cfg.stop_prob)
+        stop_ids = env_ids[chosen]
+        if not len(stop_ids):
+            return
+        lo, hi = self.cfg.stop_run_s
+        delay = torch.empty(len(stop_ids), device=self.device).uniform_(lo, hi)
+        self.stop_countdown[stop_ids] = delay
+        self.time_left[stop_ids] = torch.maximum(
+            self.time_left[stop_ids], delay + self.cfg.stop_hold_s[1] + self._env.step_dt
+        )
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        super()._resample_command(env_ids)
+        self._schedule_stop(env_ids)
+
+    def reset(self, env_ids):
+        info = super().reset(env_ids)
+        self._schedule_stop(env_ids)
+        return info
+
+    def _update_command(self):
+        active = self.stop_countdown >= 0.0
+        if active.any():
+            self.time_left[active] = torch.maximum(
+                self.time_left[active], self.stop_countdown[active] + self.cfg.stop_hold_s[1]
+            )
+            self.stop_countdown[active] -= self._env.step_dt
+            trigger = active & (self.stop_countdown <= 0.0)
+            if trigger.any():
+                ids = torch.where(trigger)[0]
+                self.stop_countdown[ids] = -1.0
+                self.from_run_stop[ids] = True
+                self.is_standing_env[ids] = True
+                self.is_heading_env[ids] = False
+                self.is_world_env[ids] = False
+                self._raw_vel_command_b[ids] = 0.0
+                self._raw_vel_command_w[ids] = 0.0
+                self.vel_command_b[ids] = 0.0
+                self.vel_command_w[ids] = 0.0
+                h_lo, h_hi = self.cfg.stop_hold_s
+                self.time_left[ids] = torch.empty(len(ids), device=self.device).uniform_(h_lo, h_hi)
+        super()._update_command()
+
+
+@dataclass(kw_only=True)
+class RunStopCommandCfg(WalkHandoffCommandCfg):
+    stop_prob: float = 0.5
+    stop_run_s: tuple[float, float] = (1.0, 5.2)
+    stop_hold_s: tuple[float, float] = (1.5, 3.0)
+
+    def build(self, env):
+        if not 0 < self.walk_fraction < 1:
+            raise ValueError("Keep both ordinary and walking resets")
+        if not 0.0 < self.stop_prob < 1.0:
+            raise ValueError("Keep both mid-run stops and uninterrupted straight runs")
+        if not (0.5 <= self.stop_run_s[0] <= self.stop_run_s[1]
+                and 0.5 <= self.stop_hold_s[0] <= self.stop_hold_s[1]):
+            raise ValueError("Invalid run-stop duration range")
+        return RunStopCommand(self, env)
+
+
+def make_run_stop_env_cfg(play=False):
+    """Isolate mid-run zero-command braking and world-level head settling from Run-Handoff."""
+    cfg = make_handoff_env_cfg(play=play)
+    if not play:
+        cfg.commands["twist"] = RunStopCommandCfg(**vars(cfg.commands["twist"]))
+        cfg.rewards["run_stop_settle"] = RewardTermCfg(
+            func=mdp.run_stop_settle_reward,
+            weight=3.0,
+            params={"fine_width_deg": 10.0, "fine_weight": 0.65},
+        )
+    return cfg
+
+
+RunStopRlCfg = deepcopy(HandoffRlCfg)
+RunStopRlCfg.experiment_name = RunStopRlCfg.run_name = "microduck_run_stop"

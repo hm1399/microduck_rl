@@ -102,6 +102,7 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | `Mjlab-Run-Level-Flat-MicroDuck` | flat | Run-Sym v1 warm start, neutral-gaze world head leveling at 0.50 m/s and 0.42 m/s turns. Evaluate without `--level-run-head`. |
 | `Mjlab-Run-Handoff-Flat-MicroDuck` | groundcontact | Run-Level warm start. Half of resets sample single-support walking states. Reward level gaze and original-heading progress during straight runs. |
 | `Mjlab-Run-Line-Flat-MicroDuck` | groundcontact | Run-Handoff 750 warm start. Adds a precision reward for sustained forward alignment. Keeps the same observation and action layout. |
+| `Mjlab-Run-Stop-Flat-MicroDuck` | groundcontact | Run-Handoff 750 warm start. Schedules mid-stride 0.50 m/s -> zero-twist stops alongside full runs and rewards rapid upright braking with a world-level head. Keeps the 61 -> 14 contract. |
 | `Mjlab-Velocity-Flat-MicroDuck-Rollers` | flat | Roller-skate velocity tracking (passive wheels under the feet) |
 | `Mjlab-Velocity-Swizzle-MicroDuck` | flat | Classic symmetric swizzle skating |
 | `Mjlab-RollerCrouch-Flat-MicroDuck` | flat | Crouch while gliding on rollers |

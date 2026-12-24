@@ -6844,6 +6844,46 @@ def straight_run_precision(env: ManagerBasedRlEnv, width_deg: float = 4.) -> tor
     return (straight_run_progress(env) * precision).nan_to_num()
 
 
+def run_stop_settle_reward(
+    env: ManagerBasedRlEnv, fine_width_deg: float = 10., fine_weight: float = 0.65,
+) -> torch.Tensor:
+    """Reward rapid horizontal braking, angular damping, and world-level head on zero twist."""
+    if not (0. < fine_width_deg <= 90. and 0. <= fine_weight <= 1.):
+        raise ValueError("Invalid run-stop head-leveling parameters")
+    data = env.scene[_DEFAULT_ASSET_CFG.name].data
+    command = env.command_manager.get_command("twist")
+    zero_twist = command.norm(dim=-1) < 0.01
+    neutral = (env.command_manager.get_command("head_pose") == 0).all(dim=1)
+    height = data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+    cos_tilt = (-data.projected_gravity_b[:, 2]).clamp(-1., 1.)
+    upright = (height > 0.09) & (cos_tilt > math.cos(math.radians(35.)))
+
+    v_xy_sq = data.root_link_lin_vel_b[:, :2].square().sum(dim=-1)
+    ang_sq = data.root_link_ang_vel_b.square().sum(dim=-1)
+    error = 1. - _head_up_cosine(env)
+    finite = (
+        torch.isfinite(command).all(dim=-1)
+        & torch.isfinite(v_xy_sq)
+        & torch.isfinite(ang_sq)
+        & torch.isfinite(error)
+        & torch.isfinite(height)
+        & torch.isfinite(cos_tilt)
+    )
+
+    brake_vel = 0.5 * torch.exp(-v_xy_sq / (0.22 ** 2)) + 0.5 * torch.exp(-v_xy_sq / (0.07 ** 2))
+    calm_ang = 0.5 * torch.exp(-ang_sq / (0.80 ** 2)) + 0.5 * torch.exp(-ang_sq / (0.30 ** 2))
+    trunk_level = torch.exp(-(1. - cos_tilt) / (1. - math.cos(math.radians(12.))))
+    settle = brake_vel * calm_ang * trunk_level
+
+    broad = torch.exp(-error / (1. - math.cos(math.radians(45.))))
+    fine = torch.exp(-error / (1. - math.cos(math.radians(fine_width_deg))))
+    head_level = (1. - fine_weight) * broad + fine_weight * fine
+    head_score = torch.where(neutral, head_level, torch.ones_like(head_level))
+
+    score = (0.35 + 0.65 * settle) * head_score
+    return torch.where(zero_twist & upright & finite, score.nan_to_num(), 0.)
+
+
 def head_ground_contact_near_standing(
     env: ManagerBasedRlEnv,
     sensor_name: str = "head_ground_contact",
