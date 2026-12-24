@@ -208,6 +208,14 @@ Never launch a long run without one.
 
 ## Training ops & reading a run
 
+- **Before scoring a checkpoint**, read the [workspace acceptance rules](https://github.com/hm1399/mujoco/blob/main/docs/scoring.md)
+  (locally `../docs/scoring.md`). Use Colab for the paired, unassisted replay.
+  Count valid starts, completed and held transitions, quality passes and full
+  sequences separately for each latency profile. Keep every attempt in the
+  denominator. A duck that stays seated fails the rise even at 0° pitch.
+  Its rise quality is undefined. Run the workspace evaluator and trace audit
+  together. Check contact, servo limits, video and the frozen holdout before
+  promoting a candidate. Reward calibration alone cannot certify a skill.
 - wandb project `mjlab_microduck`; logs in `logs/<experiment_name>/`; resume
   with `--agent.load-checkpoint model_XXXX.pt --agent.resume True`.
 - **Warm start ≠ resume.** mjlab's runner stores `common_step_counter` in the

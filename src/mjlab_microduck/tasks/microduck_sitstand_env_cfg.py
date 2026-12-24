@@ -172,8 +172,8 @@ LISTENING_PROGRESS_WEIGHT = 6.0
 LISTENING_LEG_LIMIT_MARGIN = 0.105
 LISTENING_LEG_LIMIT_WEIGHT = -10.0
 _LISTENING_LEG_JOINT_PATTERN = r"^(left|right)_(hip_yaw|hip_roll|hip_pitch|knee|ankle)$"
-# Level v6: calibrate head_tilt unit_deg to the 25° acceptance gate (free_deg=8° unchanged,
-# 3.37× steeper gradient around 25° so latency rise pitch peaks stay inside 25°).
+# Level v6 scales the tilt cost above 8° by 3.37×. A smaller angle counts
+# towards rise quality only if the robot actually gets up and stays upright.
 LISTENING_HEAD_TILT_UNIT_DEG_V6 = 25.0
 
 from mjlab.envs import ManagerBasedRlEnvCfg
@@ -1093,8 +1093,8 @@ def make_microduck_sitstand_level_v6_env_cfg(play: bool = False) -> ManagerBased
     cfg = make_microduck_sitstand_level_v5_env_cfg(play=play)
     # v5 eliminated seated hip-roll pinning (0/360) and passed 30/30 nominal, but
     # 13/30 latency rises peaked at 25.15°-27.03° (>25° gate) under unit_deg=45°
-    # (-0.297/step at 25°). Setting unit_deg=25° keeps <=8° penalty-free while
-    # scaling the tilt gradient 3.37x so 25° pays a full -1.0/step.
+    # At 25° total tilt the weighted rate changes from -0.297 to -1.0.
+    # With dt scaling at 50 Hz this contributes -0.00593 vs -0.020 per step.
     cfg.rewards["head_tilt"].params["unit_deg"] = LISTENING_HEAD_TILT_UNIT_DEG_V6
     return cfg
 

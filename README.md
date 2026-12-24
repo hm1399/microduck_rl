@@ -95,7 +95,7 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | `Mjlab-SitStand-Level-V3-Flat-MicroDuck` | flat | Retains v2 and scores signed progress of trunk height and both knees toward the moving target. Verify that each rise begins seated and each descent begins standing. |
 | `Mjlab-SitStand-Level-V4-Flat-MicroDuck` | flat | Uses both knees for the Gaussian and L1 tracking terms. Keeps the full leg pose in the composite score and v3's progress and impact constraints. Check shin support to distinguish sitting from squatting. |
 | `Mjlab-SitStand-Level-V5-Flat-MicroDuck` | flat | Retains v4's knee tracking and adds a qpos-side limit-proximity penalty on the 10 leg joints (6° interior margin) to prevent seated hip-roll pinning past ±22°. |
-| `Mjlab-SitStand-Level-V6-Flat-MicroDuck` | flat | Retains v5's knee tracking and 6° leg limit-proximity penalty, and tightens `head_tilt` calibration (`unit_deg` 45° → 25°, keeping ≤8° free) so latency rise pitch peaks stay inside 25°. |
+| `Mjlab-SitStand-Level-V6-Flat-MicroDuck` | flat | Retains v5's knee tracking and 6° leg limit margin. Changes `head_tilt` calibration from 45° to 25°, keeping ≤8° free. [Verify a completed rise](https://github.com/hm1399/mujoco/blob/main/docs/scoring.md) before comparing pitch. The calibration imposes no hard angular bound. |
 | `Mjlab-GroundPick-{Flat,Rough}-MicroDuck` | flat/rough | Crouch and touch the ground with the mouth tip, return to stand |
 | `Mjlab-BallKick-Flat-MicroDuck` | flat | Kick a 70 mm / 15 g ball forward (actor is ball-blind) |
 | `Mjlab-Roulade-Flat-MicroDuck` | flat | Forward roll over the head, land back on the feet |
