@@ -6884,6 +6884,61 @@ def run_stop_settle_reward(
     return torch.where(zero_twist & upright & finite, score.nan_to_num(), 0.)
 
 
+def running_flight_phase_reward(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    min_cmd_vx: float = 0.40,
+    min_alt_air_s: float = 0.02,
+    fine_width_deg: float = 10.,
+    fine_weight: float = 0.65,
+) -> torch.Tensor:
+    """Reward alternating double-flight strides during fast forward running."""
+    if not (0. < fine_width_deg <= 90. and 0. <= fine_weight <= 1. and min_alt_air_s >= 0.):
+        raise ValueError("Invalid running_flight_phase parameters")
+    if sensor_name not in env.scene.sensors:
+        return torch.zeros(env.num_envs, device=env.device)
+    sensor = env.scene.sensors[sensor_name]
+    found = sensor.data.found
+    air_time = sensor.data.current_air_time
+    if found.dim() != 2 or found.shape[1] != 2 or air_time is None or air_time.shape != found.shape:
+        raise ValueError(f"{sensor_name} must expose 2-foot found and current_air_time tensors")
+
+    data = env.scene[_DEFAULT_ASSET_CFG.name].data
+    command = env.command_manager.get_command("twist")
+    target = command[:, 0]
+    running_cmd = target >= min_cmd_vx
+    neutral = (env.command_manager.get_command("head_pose") == 0).all(dim=1)
+
+    height = data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+    cos_tilt = (-data.projected_gravity_b[:, 2]).clamp(-1., 1.)
+    upright = (height > 0.095) & (cos_tilt > math.cos(math.radians(20.)))
+
+    vx = data.root_link_lin_vel_b[:, 0]
+    denom = (target - 0.30).clamp_min(0.10)
+    forward = ((vx - 0.30) / denom).clamp(0., 1.)
+    tracking = torch.exp(-((vx - target) / 0.25).square())
+
+    error = 1. - _head_up_cosine(env)
+    broad = torch.exp(-error / (1. - math.cos(math.radians(45.))))
+    fine = torch.exp(-error / (1. - math.cos(math.radians(fine_width_deg))))
+    head_level = (1. - fine_weight) * broad + fine_weight * fine
+    head_score = torch.where(neutral, head_level, torch.ones_like(head_level))
+
+    double_flight = (found == 0).all(dim=-1)
+    alternating = (air_time[:, 0] - air_time[:, 1]).abs() >= min_alt_air_s
+    finite = (
+        torch.isfinite(command).all(dim=-1)
+        & torch.isfinite(vx)
+        & torch.isfinite(height)
+        & torch.isfinite(cos_tilt)
+        & torch.isfinite(error)
+        & torch.isfinite(air_time).all(dim=-1)
+    )
+    score = forward * tracking * head_score
+    active = running_cmd & upright & double_flight & alternating & finite
+    return torch.where(active, score.nan_to_num(), 0.)
+
+
 def head_ground_contact_near_standing(
     env: ManagerBasedRlEnv,
     sensor_name: str = "head_ground_contact",

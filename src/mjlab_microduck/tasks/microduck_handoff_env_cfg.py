@@ -302,3 +302,25 @@ def make_run_stop_v2_env_cfg(play=False):
 
 RunStopV2RlCfg = deepcopy(HandoffRlCfg)
 RunStopV2RlCfg.experiment_name = RunStopV2RlCfg.run_name = "microduck_run_stop_v2"
+
+
+def make_run_stop_v3_env_cfg(play=False):
+    """Keep v2's 0..6 delay envelope and add alternating double-flight running reward."""
+    cfg = make_run_stop_v2_env_cfg(play=play)
+    if not play:
+        cfg.rewards["running_flight_phase"] = RewardTermCfg(
+            func=mdp.running_flight_phase_reward,
+            weight=1.5,
+            params={
+                "sensor_name": "feet_ground_contact",
+                "min_cmd_vx": 0.40,
+                "min_alt_air_s": 0.02,
+                "fine_width_deg": 10.0,
+                "fine_weight": 0.65,
+            },
+        )
+    return cfg
+
+
+RunStopV3RlCfg = deepcopy(RunStopV2RlCfg)
+RunStopV3RlCfg.experiment_name = RunStopV3RlCfg.run_name = "microduck_run_stop_v3"
