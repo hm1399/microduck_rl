@@ -422,3 +422,139 @@ def test_run_head_brake_zeroes_command_immediately_and_yields_to_recovery(motion
     assert policy.current_policy == "standing"
     assert policy._head_exit_steps == 0
     assert policy.recovering_from_fall
+
+
+@pytest.fixture
+def sitstand_policy(ip, motion_policy):
+    from types import SimpleNamespace
+
+    p = motion_policy
+    p.sit_session = object()
+    p.is_sitstand = True
+    p._sitstand_rise_ticks = 0
+    p.skill_gate = ip.SkillGate()
+    p._floor, p._feet, p._trunk_qvel_adr = 0, {2, 3}, 0
+    p.command = np.zeros(13, dtype=np.float32)
+    p.vel_cmd = np.zeros(3, dtype=np.float32)
+    p.run_requested = False
+    p.data.qpos = np.array([0.0, 0.0, 0.116, 1.0, 0.0, 0.0, 0.0])
+    p.data.qvel = np.zeros(6)
+    p.data.contact = SimpleNamespace(geom=[(0, 2), (3, 0)])
+    for _ in range(10):
+        p.update_auto_recover()
+    return p
+
+
+def test_sitstand_rise_exempts_low_height_until_upright_then_restores_fall_guard(ip, sitstand_policy, monkeypatch):
+    p = sitstand_policy
+    p.bam_ctrl, p.model = None, None
+    monkeypatch.setattr(ip.mujoco, "mj_step", lambda *_: None)
+
+    p.toggle_sit()
+    assert p.sit_mode and p.current_policy == "sit" and p.ort_session is p.sit_session
+    assert p.command[0] == 1.0
+    p.data.qpos[2] = 0.060
+
+    # Start active rise: low height must NOT trigger auto-recover
+    p.toggle_sit()
+    assert not p.sit_mode and p.current_policy == "sit" and p.ort_session is p.sit_session
+    assert p.command[0] == 0.0 and p._sitstand_rise_ticks == ip.SITSTAND_RISE_TIMEOUT_TICKS
+    for _ in range(5):
+        p.update_auto_recover()
+        assert not p.recovering_from_fall and p.ort_session is p.sit_session
+    assert p._sitstand_rise_ticks == ip.SITSTAND_RISE_TIMEOUT_TICKS  # physics ticks only
+    p.step_physics()
+    assert p._sitstand_rise_ticks == ip.SITSTAND_RISE_TIMEOUT_TICKS - 1
+
+    # Upright completion clears exemption immediately and restores normal z < 0.085 guard
+    p.data.qpos[2] = 0.115
+    p.update_auto_recover()
+    assert p._sitstand_rise_ticks == 0 and not p.recovering_from_fall
+    assert p.current_policy == "sit" and p.ort_session is p.sit_session
+
+    p.data.qpos[2] = 0.075
+    p.update_auto_recover()
+    assert p.recovering_from_fall and p.ort_session is p.standing_session
+
+
+def test_sitstand_rise_still_triggers_recovery_on_true_tip(ip, sitstand_policy):
+    import math
+
+    p = sitstand_policy
+    p.toggle_sit()
+    p.data.qpos[2] = 0.060
+    p.toggle_sit()
+    assert p._sitstand_rise_ticks > 0
+
+    # 50° pitch tip during rise must trigger immediate standing recovery
+    half = math.radians(50.0) / 2.0
+    p.data.qpos[3:7] = [math.cos(half), 0.0, math.sin(half), 0.0]
+    p.update_auto_recover()
+    assert p.recovering_from_fall and p._sitstand_rise_ticks == 0
+    assert p.current_policy == "standing" and p.ort_session is p.standing_session
+
+
+def test_sitstand_rise_times_out_if_stuck_low_and_ignores_repeated_toggle(ip, sitstand_policy, monkeypatch):
+    p = sitstand_policy
+    p.bam_ctrl, p.model = None, None
+    monkeypatch.setattr(ip.mujoco, "mj_step", lambda *_: None)
+
+    p.toggle_sit()
+    p.data.qpos[2] = 0.060
+    p.toggle_sit()
+    for tick in range(ip.SITSTAND_RISE_TIMEOUT_TICKS):
+        if tick == 10:
+            before = p._sitstand_rise_ticks
+            p.toggle_sit()  # repeated toggle must neither re-sit nor extend timer
+            assert not p.sit_mode and p._sitstand_rise_ticks == before
+        p.update_auto_recover()
+        assert not p.recovering_from_fall
+        p.step_physics()
+    assert p._sitstand_rise_ticks == 0
+    p.update_auto_recover()
+    assert p.recovering_from_fall and p.ort_session is p.standing_session
+
+
+def test_sitstand_rejects_premature_walk_with_no_residual_and_clears_on_reset(ip, sitstand_policy):
+    p = sitstand_policy
+    p.toggle_sit()
+    p.data.qpos[2] = 0.060
+
+    # Premature walk while seated leaves no residual command
+    p.set_vel_cmd(0.25, 0.0, 0.1, run=True)
+    assert p.sit_mode and p.ort_session is p.sit_session
+    assert not p.vel_cmd.any() and not p.run_requested
+
+    # Premature walk during rise leaves no residual command and cannot switch early
+    p.toggle_sit()
+    assert p._sitstand_rise_ticks > 0
+    p.set_vel_cmd(0.30, 0.0, 0.0, run=True)
+    assert p.current_policy == "sit" and p.ort_session is p.sit_session
+    assert not p.vel_cmd.any() and not p.run_requested and not p.command.any()
+    assert not p._permit_entry("kick_left")
+
+    # Reset clears active rise state cleanly
+    p.reset_skill_state()
+    assert p._sitstand_rise_ticks == 0
+
+    # After upright completion, fresh walk command switches cleanly to walking
+    p.data.qpos[2] = 0.116
+    for _ in range(10):
+        p.update_auto_recover()
+    p.toggle_sit()
+    p.data.qpos[2] = 0.060
+    p.toggle_sit()
+    p.data.qpos[2] = 0.116
+    p.update_auto_recover()
+    assert p._sitstand_rise_ticks == 0
+    p.set_vel_cmd(0.20, 0.0, 0.0)
+    assert p.current_policy == "walking" and p.ort_session is p.walking_session
+    np.testing.assert_allclose(p.command[:3], [0.20, 0.0, 0.0])
+
+
+def test_legacy_one_way_sit_never_arms_sitstand_rise_guard(sitstand_policy):
+    p = sitstand_policy
+    p.is_sitstand = False
+    p.toggle_sit()
+    p.toggle_sit()
+    assert p._sitstand_rise_ticks == 0 and p.current_policy == "standing"

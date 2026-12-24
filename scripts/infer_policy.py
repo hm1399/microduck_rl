@@ -265,9 +265,14 @@ class RemoteControlInput:
                 return commands
 
 
+SITSTAND_RISE_TIMEOUT_TICKS = 150  # 3.0 s @ 50 Hz; matches rise acceptance deadline
+
+
 class PolicyInference:
     skill_gate = None
     latency = None
+    is_sitstand = False
+    _sitstand_rise_ticks = 0
 
     def __init__(self, model, data, walking_onnx_path=None, action_scale=1.0, bam_ctrl=None,
                  delay_min_lag=0, delay_max_lag=0,
@@ -366,6 +371,7 @@ class PolicyInference:
         self.sit_session = None
         self.sit_mode = False
         self.is_sitstand = False
+        self._sitstand_rise_ticks = 0
         if sit_onnx_path and sitstand_onnx_path:
             raise ValueError("Provide only one of --sit / --sitstand")
         if sit_onnx_path:
@@ -582,6 +588,7 @@ class PolicyInference:
             self.latency.reset()
         self._head_exit_steps = 0
         self._run_stop = None
+        self._sitstand_rise_ticks = 0
         self.recovering_from_fall = self.run_requested = False
         self._upright_streak = 0
 
@@ -589,6 +596,7 @@ class PolicyInference:
         if self.skill_gate is None:
             return True
         busy = (self.recovering_from_fall or self.ground_pick_mode or self.sit_mode
+                or self._sitstand_rise_ticks > 0
                 or self.slope_mode or self.behavior_mode is not None
                 or self.current_policy == "braking" or np.any(self.vel_cmd))
         if not self.skill_gate.permits(name, busy=busy):
@@ -667,6 +675,8 @@ class PolicyInference:
             return  # Don't switch during ground pick
         if self.sit_mode:
             return  # Don't switch while sitting
+        if self._sitstand_rise_ticks > 0:
+            return  # Stay on sitstand policy until active rise completes or times out
         if self.slope_mode:
             return  # Don't switch during slope mode
         if self.behavior_mode is not None:
@@ -709,11 +719,16 @@ class PolicyInference:
             return
         if self.ground_pick_mode or self.sit_mode or self.slope_mode or self.behavior_mode is not None:
             return
+        if self._sitstand_rise_ticks > 0 and (self.current_policy != "sit" or not self.is_sitstand):
+            self._sitstand_rise_ticks = 0
         adr = self._trunk_qpos_adr
         z = float(self.data.qpos[adr + 2])
         _, qx, qy, _ = [float(v) for v in self.data.qpos[adr + 3:adr + 7]]
         cos_tilt = max(-1.0, min(1.0, 1.0 - 2.0 * (qx * qx + qy * qy)))
         tilt_deg = math.degrees(math.acos(cos_tilt))
+        if self._sitstand_rise_ticks > 0 and z >= 0.105 and tilt_deg < 15.0:
+            self._sitstand_rise_ticks = 0
+        sitstand_rising = self._sitstand_rise_ticks > 0
 
         if self.skill_gate is not None:
             contacts = self.data.contact.geom
@@ -734,8 +749,9 @@ class PolicyInference:
             return
 
         if not self.recovering_from_fall:
-            if tilt_deg > 40.0 or z < 0.085:
+            if tilt_deg > 40.0 or (z < 0.085 and not sitstand_rising):
                 self.recovering_from_fall = True
+                self._sitstand_rise_ticks = 0
                 if self.skill_gate is not None:
                     self.skill_gate = SkillGate()
                 self._head_exit_steps = 0
@@ -762,6 +778,14 @@ class PolicyInference:
         """Set velocity command (used for walking / policy switching)."""
         if not np.isfinite([lin_vel_x, lin_vel_y, ang_vel_z]).all():
             raise ValueError("Nonfinite velocity command")
+        if self.sit_mode or self._sitstand_rise_ticks > 0:
+            self.run_requested = False
+            self.vel_cmd = np.zeros(3, dtype=np.float32)
+            self._update_command()
+            if lin_vel_x or lin_vel_y or ang_vel_z or run:
+                state = "sitting" if self.sit_mode else "rising"
+                print(f"Vel cmd ignored while {state} [{self.current_policy}]")
+            return
         self.run_requested = run and self.running_session is not None
         self.vel_cmd = np.array([lin_vel_x, lin_vel_y, ang_vel_z], dtype=np.float32)
         self._update_policy_session()
@@ -1061,10 +1085,15 @@ class PolicyInference:
         if self.behavior_mode is not None:
             print(f"Cannot sit during {self.behavior_mode}")
             return
+        if not self.sit_mode and self._sitstand_rise_ticks > 0:
+            print("Sit: ignored while sitstand rise is in progress")
+            return
         if not self.sit_mode and not self._permit_entry("sit"):
             return
         self.sit_mode = not self.sit_mode
         if self.sit_mode:
+            self._sitstand_rise_ticks = 0
+            self.run_requested = False
             self.vel_cmd = np.zeros(3, dtype=np.float32)
             self.current_policy = "sit"
             self.ort_session = self.sit_session
@@ -1072,9 +1101,15 @@ class PolicyInference:
         elif self.is_sitstand:
             # Stay on the sitstand session — it stands up itself (flag → 0).
             # Do NOT swap to the standing policy here: it would take over
-            # mid-rise from a seated state it wasn't trained on.
+            # mid-rise from a seated state it wasn't trained on. Exempt only
+            # the low-z fall trigger for a bounded window; true tilt > 40°
+            # still hands off to standing recovery immediately.
+            self.run_requested = False
+            self.vel_cmd = np.zeros(3, dtype=np.float32)
+            self._sitstand_rise_ticks = SITSTAND_RISE_TIMEOUT_TICKS
             print("Sit: OFF → sitstand policy standing up (flag=0)")
         else:
+            self._sitstand_rise_ticks = 0
             if self.standing_session:
                 self.current_policy = "standing"
             else:
@@ -1177,6 +1212,8 @@ class PolicyInference:
         if self._run_stop is not None:
             v = self.data.qvel[self._trunk_qvel_adr:self._trunk_qvel_adr + 2]
             self._run_stop.advance(np.linalg.norm(v))
+        if self._sitstand_rise_ticks > 0:
+            self._sitstand_rise_ticks -= 1
 
     def set_position_targets(self, target_positions):
         """Send joint position targets to the actuators.
