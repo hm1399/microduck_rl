@@ -278,3 +278,27 @@ def make_run_stop_env_cfg(play=False):
 
 RunStopRlCfg = deepcopy(HandoffRlCfg)
 RunStopRlCfg.experiment_name = RunStopRlCfg.run_name = "microduck_run_stop"
+
+
+def make_run_stop_v2_env_cfg(play=False):
+    """Isolate 0..6 physics-step actuator lag and 0..1 joint_vel lag coverage from Run-Handoff."""
+    cfg = make_handoff_env_cfg(play=play)
+    if not play:
+        robot_cfg = cfg.scene.entities["robot"]
+        act = deepcopy(robot_cfg.articulation.actuators[0])
+        act.delay_min_lag = 0
+        act.delay_max_lag = 6
+        act.delay_update_period = 200
+        act.delay_per_env_phase = True
+        robot_cfg.articulation.actuators = (act, *robot_cfg.articulation.actuators[1:])
+
+        jvel = deepcopy(cfg.observations["actor"].terms["joint_vel"])
+        jvel.delay_min_lag = 0
+        jvel.delay_max_lag = 1
+        jvel.delay_update_period = 64
+        cfg.observations["actor"].terms["joint_vel"] = jvel
+    return cfg
+
+
+RunStopV2RlCfg = deepcopy(HandoffRlCfg)
+RunStopV2RlCfg.experiment_name = RunStopV2RlCfg.run_name = "microduck_run_stop_v2"
