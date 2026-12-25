@@ -67,11 +67,13 @@ from .microduck_handoff_env_cfg import (
     RunStopRlCfg,
     RunStopV2RlCfg,
     RunStopV3RlCfg,
+    RunStopV4RlCfg,
     make_handoff_env_cfg,
     make_run_line_env_cfg,
     make_run_stop_env_cfg,
     make_run_stop_v2_env_cfg,
     make_run_stop_v3_env_cfg,
+    make_run_stop_v4_env_cfg,
 )
 from .microduck_stand_env_cfg import (
     make_microduck_v4_stand_env_cfg,
@@ -255,6 +257,14 @@ register_mjlab_task(
     env_cfg=make_run_stop_v3_env_cfg(),
     play_env_cfg=make_run_stop_v3_env_cfg(play=True),
     rl_cfg=RunStopV3RlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-Run-Stop-V4-Flat-MicroDuck",
+    env_cfg=make_run_stop_v4_env_cfg(),
+    play_env_cfg=make_run_stop_v4_env_cfg(play=True),
+    rl_cfg=RunStopV4RlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 

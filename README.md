@@ -105,6 +105,7 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | `Mjlab-Run-Stop-Flat-MicroDuck` | groundcontact | Run-Handoff 750 warm start. Schedules mid-stride 0.50 m/s -> zero-twist stops alongside full runs and rewards rapid upright braking with a world-level head. Keeps the 61 -> 14 contract. |
 | `Mjlab-Run-Stop-V2-Flat-MicroDuck` | groundcontact | Run-Handoff 750 warm start. Preserves all Run-Handoff rewards and 10 s straight runs, widening actuator lag DR to 0..6 physics steps (200-step periodic) and `joint_vel` lag to 0..1 steps (64-step periodic) so nominal 0-lag braking is in-distribution alongside 15-30 ms latency. |
 | `Mjlab-Run-Stop-V3-Flat-MicroDuck` | groundcontact | Retains v2's 0..6 physics-step delay envelope and adds `running_flight_phase` (alternating double-flight reward gated on `vx >= 0.40` and world-level head, zero during walk/stop) to preserve a true >=5% running flight phase across nominal and latency. |
+| `Mjlab-Run-Stop-V4-Flat-MicroDuck` | groundcontact | Calibrates v3's `running_flight_phase` weight from 1.5 to 12.0 with an 80 ms flight-burst cap (`max_flight_s=0.08`) to overcome the Fr=0.255 fast-walk basin while preserving v2's 0..6 delay envelope and dual-profile braking. |
 | `Mjlab-Velocity-Flat-MicroDuck-Rollers` | flat | Roller-skate velocity tracking (passive wheels under the feet) |
 | `Mjlab-Velocity-Swizzle-MicroDuck` | flat | Classic symmetric swizzle skating |
 | `Mjlab-RollerCrouch-Flat-MicroDuck` | flat | Crouch while gliding on rollers |

@@ -6889,11 +6889,17 @@ def running_flight_phase_reward(
     sensor_name: str = "feet_ground_contact",
     min_cmd_vx: float = 0.40,
     min_alt_air_s: float = 0.02,
+    max_flight_s: float | None = None,
     fine_width_deg: float = 10.,
     fine_weight: float = 0.65,
 ) -> torch.Tensor:
     """Reward alternating double-flight strides during fast forward running."""
-    if not (0. < fine_width_deg <= 90. and 0. <= fine_weight <= 1. and min_alt_air_s >= 0.):
+    if not (
+        0. < fine_width_deg <= 90.
+        and 0. <= fine_weight <= 1.
+        and min_alt_air_s >= 0.
+        and (max_flight_s is None or max_flight_s > 0.)
+    ):
         raise ValueError("Invalid running_flight_phase parameters")
     if sensor_name not in env.scene.sensors:
         return torch.zeros(env.num_envs, device=env.device)
@@ -6926,6 +6932,8 @@ def running_flight_phase_reward(
 
     double_flight = (found == 0).all(dim=-1)
     alternating = (air_time[:, 0] - air_time[:, 1]).abs() >= min_alt_air_s
+    if max_flight_s is not None:
+        double_flight = double_flight & (air_time.min(dim=-1).values <= max_flight_s)
     finite = (
         torch.isfinite(command).all(dim=-1)
         & torch.isfinite(vx)

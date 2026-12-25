@@ -324,3 +324,17 @@ def make_run_stop_v3_env_cfg(play=False):
 
 RunStopV3RlCfg = deepcopy(RunStopV2RlCfg)
 RunStopV3RlCfg.experiment_name = RunStopV3RlCfg.run_name = "microduck_run_stop_v3"
+
+
+def make_run_stop_v4_env_cfg(play=False):
+    """Scale running_flight_phase weight (1.5 -> 12.0) with an 80 ms flight-burst cap."""
+    cfg = make_run_stop_v3_env_cfg(play=play)
+    if not play:
+        rf = cfg.rewards["running_flight_phase"]
+        rf.weight = 12.0
+        rf.params["max_flight_s"] = 0.08
+    return cfg
+
+
+RunStopV4RlCfg = deepcopy(RunStopV3RlCfg)
+RunStopV4RlCfg.experiment_name = RunStopV4RlCfg.run_name = "microduck_run_stop_v4"
