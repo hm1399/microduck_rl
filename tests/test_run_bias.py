@@ -1,4 +1,6 @@
+import json
 import math
+import sys
 from types import SimpleNamespace as NS
 
 import pytest
@@ -10,6 +12,47 @@ from mjlab_microduck.skill_contract import OBS
 
 TASK = "Mjlab-Run-Bias-Flat-MicroDuck"
 BASE = "Mjlab-Run-Stop-V5-Flat-MicroDuck"
+
+
+def test_rollout_recorder_keeps_unfinished_episodes_without_mutating_rewards(capsys):
+    cfg = load_env_cfg(TASK).recorders["run_bias_rewards"]
+    assert "run_bias_rewards" not in load_env_cfg(TASK, play=True).recorders
+    assert "run_bias_rewards" not in load_env_cfg(BASE).recorders
+    terms = ["stable_run_direction", "upright", "straight_run_progress", "running_flight_phase"]
+    buf = torch.tensor([[.02, 1., .20, 0.], [0., 1., .70, 0.]])
+    before = buf.clone()
+    env = NS(device="cpu", num_envs=2, reward_manager=NS(active_terms=terms, _step_reward=buf))
+    recorder = cfg.func(cfg, env)
+    capsys.readouterr()
+    for _ in range(119):
+        recorder.record_post_step()
+    assert not capsys.readouterr().out
+    torch.testing.assert_close(buf, before)
+    buf[0, 3] = .5
+    recorder.record_post_step()
+    recorder.record_post_step()
+    out = capsys.readouterr().out
+    assert json.loads(out.split("[run-bias] positive_steps ")[1]) == {
+        "samples": 240, "stable_run_direction": 120,
+        "straight_run_progress": 240, "running_flight_phase": 1,
+    }
+    assert out.count("positive_steps") == 1
+
+
+def test_run_bias_train_cli_accepts_the_recorder(monkeypatch):
+    from mjlab.scripts import train
+
+    parsed = []
+    monkeypatch.setattr(train, "launch_training", lambda **kw: parsed.append(kw))
+    monkeypatch.setattr(sys, "argv", [
+        "train", TASK, "--env.scene.num-envs", "64", "--agent.max_iterations", "5",
+        "--agent.seed", "42", "--agent.logger", "tensorboard", "--agent.resume", "True",
+        "--agent.load_run", "warm_start_base", "--agent.load_checkpoint", "base_ckpt.pt",
+    ])
+    train.main()
+    record, = parsed
+    assert record["task_id"] == TASK
+    assert "run_bias_rewards" in record["args"].env.recorders
 
 
 def test_bias_uses_existing_observations_commands_and_delays():

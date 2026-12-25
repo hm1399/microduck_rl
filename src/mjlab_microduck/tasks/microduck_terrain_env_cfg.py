@@ -77,11 +77,11 @@ def make_microduck_terrain_env_cfg(play: bool = False):
         seed=42, size=(14.0, 14.0), border_width=2.0,
         curriculum=True, num_rows=1, num_cols=5,
         sub_terrains={
-            "flat": BoxFlatTerrainCfg(proportion=4),
-            "grade03": WalkStripCfg(proportion=3, grade=0.03),
-            "grade06": WalkStripCfg(proportion=3, grade=0.06),
-            "boards04": WalkStripCfg(proportion=3, rise=0.004),
-            "boards08": WalkStripCfg(proportion=3, rise=0.008),
+            "flat": BoxFlatTerrainCfg(proportion=4.0),
+            "grade03": WalkStripCfg(proportion=3.0, grade=0.03),
+            "grade06": WalkStripCfg(proportion=3.0, grade=0.06),
+            "boards04": WalkStripCfg(proportion=3.0, rise=0.004),
+            "boards08": WalkStripCfg(proportion=3.0, rise=0.008),
         },
     )
     # Keep the old solver, contact stiffness and DR. Leave room for two

@@ -1,3 +1,5 @@
+import sys
+
 import mujoco
 import numpy as np
 import pytest
@@ -6,10 +8,35 @@ from mjlab.terrains.terrain_generator import TerrainGenerator
 
 from mjlab_microduck.tasks import MicroduckOnPolicyRunner
 from mjlab_microduck.robot.microduck_constants import get_backlash_spec, get_standup_spec, get_walk_spec
-from mjlab_microduck.tasks.microduck_terrain_env_cfg import make_microduck_terrain_env_cfg
+from mjlab_microduck.tasks.microduck_terrain_env_cfg import WalkStripCfg, make_microduck_terrain_env_cfg
 from mjlab_microduck.terrain import deck
 
 TASK = "Mjlab-Velocity-Sym-Rough-MicroDuck"
+
+
+@pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
+def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations):
+    """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
+    from mjlab.scripts import train
+
+    parsed = []
+    monkeypatch.setattr(train, "launch_training", lambda **kw: parsed.append(kw))
+    monkeypatch.setattr(sys, "argv", [
+        "train", TASK, "--env.scene.num-envs", str(envs),
+        "--agent.max_iterations", str(iterations), "--agent.seed", "42",
+        "--agent.logger", "tensorboard", "--agent.resume", "True",
+        "--agent.load_run", "warm_start_base", "--agent.load_checkpoint", "base_ckpt.pt",
+    ])
+    train.main()
+    record, = parsed
+    cfg = record["args"]
+    assert record["task_id"] == TASK
+    assert cfg.env.scene.num_envs == envs and cfg.agent.max_iterations == iterations
+    assert cfg.agent.resume and cfg.agent.load_checkpoint == "base_ckpt.pt"
+    strips = cfg.env.scene.terrain.terrain_generator.sub_terrains
+    assert all(isinstance(strip.proportion, float) for strip in strips.values())
+    assert isinstance(strips["grade06"], WalkStripCfg) and strips["grade06"].grade == 0.06
+    assert strips["boards08"].rise == 0.008
 
 
 def test_transfer_keeps_the_flat_walker_and_its_final_stage():

@@ -1,4 +1,5 @@
 """Opt-in physical walk-to-run takeovers. The source task is never mutated."""
+import json
 import os
 from copy import deepcopy
 from dataclasses import dataclass
@@ -7,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from mjlab.managers import RewardTermCfg
+from mjlab.managers.recorder_manager import RecorderTerm, RecorderTermCfg
 
 from mjlab_microduck.robot.microduck_constants import MICRODUCK_STANDUP_ROBOT_CFG
 from mjlab_microduck.skill_contract import CONTROL_DT, JOINTS, RUN_SPEED
@@ -387,6 +389,34 @@ class RunBiasCommandCfg(WalkHandoffCommandCfg):
         return RunBiasCommand(self, env)
 
 
+class RunBiasRewardRecorder(RecorderTerm):
+    """Count actual positive rewards, including steps from unfinished episodes."""
+
+    terms = ("straight_run_progress", "running_flight_phase", "stable_run_direction")
+    window = 120  # Five PPO rollouts of 24 steps.
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        names = env.reward_manager.active_terms
+        self.indices = torch.tensor([names.index(k) for k in self.terms], device=env.device)
+        self.counts = torch.zeros_like(self.indices)
+        self.steps = 0
+
+    def record_post_step(self):
+        if self.steps >= self.window:
+            return
+        # mjlab 1.3.0 keeps this weighted, pre-dt buffer through partial resets.
+        # Read it once. Re-evaluating after reset would score the next episode.
+        values = self._env.reward_manager._step_reward.index_select(1, self.indices)
+        self.counts += (values > 0).sum(dim=0)
+        self.steps += 1
+        if self.steps == self.window:
+            counts = dict(zip(self.terms, self.counts.tolist(), strict=True))
+            print("[run-bias] positive_steps " + json.dumps(dict(
+                samples=self.steps * self._env.num_envs, **counts,
+            )), flush=True)
+
+
 def make_run_bias_env_cfg(play=False):
     """Keep the v5 walker bank and delays. Change only the straight-run score."""
     cfg = make_run_stop_v5_env_cfg(play=play)
@@ -396,6 +426,7 @@ def make_run_bias_env_cfg(play=False):
             func=mdp.stable_run_direction, weight=1.0,
             params={"width": .08, "flight_params": deepcopy(cfg.rewards["running_flight_phase"].params)},
         )
+        cfg.recorders["run_bias_rewards"] = RecorderTermCfg(func=RunBiasRewardRecorder)
     return cfg
 
 
