@@ -85,6 +85,7 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | Task id | Terrain | Description |
 |---|---|---|
 | `Mjlab-Velocity-{Flat,Rough}-MicroDuck` | flat/rough | **The main task**: walking with velocity commands + head-pose commands |
+| `Mjlab-Velocity-Sym-Rough-MicroDuck` | flat, ramps, low boards | Transfer Velocity-Sym v1 checkpoint 3999 at its final curriculum settings. Fixed strips include 3% and 6% grades and 4 mm and 8 mm surface changes. Keeps the 61-D actor blind to the terrain. Use the [Colab training and evaluation plan](https://github.com/hm1399/mujoco/blob/main/docs/terrain_walk.md). |
 | `Mjlab-VelStand-{Flat,Rough}-MicroDuck` | flat/rough | Walking + fall recovery in one policy |
 | `Mjlab-StandUp-{Flat,Rough}-MicroDuck` | flat/rough | Stand up from face-down/face-up/sitting, then hold the stand + body-pose control |
 | `v6.11-FaceUpStand` | flat | Rear-tilt recovery from the original v6 checkpoint. Recovery time scores zero at 3 s, with quadratic early credit and increasing late cost. The longest uninterrupted stand earns up to 8 points over 5 s. |
@@ -107,6 +108,7 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | `Mjlab-Run-Stop-V3-Flat-MicroDuck` | groundcontact | Retains v2's 0..6 physics-step delay envelope and adds `running_flight_phase` (alternating double-flight reward gated on `vx >= 0.40` and world-level head, zero during walk/stop) to preserve a true >=5% running flight phase across nominal and latency. |
 | `Mjlab-Run-Stop-V4-Flat-MicroDuck` | groundcontact | Calibrates v3's `running_flight_phase` weight from 1.5 to 12.0 with an 80 ms flight-burst cap (`max_flight_s=0.08`) to overcome the Fr=0.255 fast-walk basin while preserving v2's 0..6 delay envelope and dual-profile braking. |
 | `Mjlab-Run-Stop-V5-Flat-MicroDuck` | groundcontact | Tunes v4's `running_flight_phase` weight from 12.0 down to 5.0 (keeping `max_flight_s=0.08` and v2's 0..6 delay envelope) to hold the ~15–20% alternating flight and zero hip-yaw limit-excess basin through full latency-stop convergence. |
+| `Mjlab-Run-Bias-Flat-MicroDuck` | groundcontact | Transfer Run-Stop v5 checkpoint 1250. Score sustained yaw bias during actual forward progress with extra credit for alternating flight. The actor still uses the same 61 inputs, with no simulator position feedback. [Plan and tests](https://github.com/hm1399/mujoco/blob/main/docs/run_bias.md). |
 | `Mjlab-Velocity-Flat-MicroDuck-Rollers` | flat | Roller-skate velocity tracking (passive wheels under the feet) |
 | `Mjlab-Velocity-Swizzle-MicroDuck` | flat | Classic symmetric swizzle skating |
 | `Mjlab-RollerCrouch-Flat-MicroDuck` | flat | Crouch while gliding on rollers |

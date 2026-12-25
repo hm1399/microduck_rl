@@ -997,6 +997,22 @@ MicroduckVelocitySymRlCfg.algorithm.symmetry_cfg = deepcopy(SYMMETRY_CFG)
 MicroduckVelocitySymRlCfg.max_iterations = 4_000
 
 
+def include_nominal_latency(cfg: ManagerBasedRlEnvCfg) -> None:
+    """Use the Run-Stop v2 lag envelope without mutating a shared robot recipe."""
+    robot = deepcopy(cfg.scene.entities["robot"])
+    cfg.scene.entities["robot"] = robot
+    act = robot.articulation.actuators[0]
+    act.delay_min_lag = 0
+    act.delay_max_lag = 6
+    act.delay_update_period = 200
+    act.delay_per_env_phase = True
+    jvel = deepcopy(cfg.observations["actor"].terms["joint_vel"])
+    jvel.delay_min_lag = 0
+    jvel.delay_max_lag = 1
+    jvel.delay_update_period = 64
+    cfg.observations["actor"].terms["joint_vel"] = jvel
+
+
 def make_microduck_run_sym_env_cfg(
     play: bool = False,
     rough: bool = False,

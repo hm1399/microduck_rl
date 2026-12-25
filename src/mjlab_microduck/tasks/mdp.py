@@ -6947,6 +6947,28 @@ def running_flight_phase_reward(
     return torch.where(active, score.nan_to_num(), 0.)
 
 
+def stable_run_direction(env: ManagerBasedRlEnv, width: float, flight_params: dict) -> torch.Tensor:
+    """Pay for low signed turn bias during actual running and alternating flight."""
+    if not math.isfinite(width) or width <= 0:
+        raise ValueError("Expected a positive yaw rate width")
+    term = env.command_manager.get_term("twist")
+    data = env.scene[_DEFAULT_ASSET_CFG.name].data
+    yaw = data.heading_w
+    _, bias = term.next_rates(yaw)
+    delta = yaw - term.start_heading
+    vx, vy = data.root_link_lin_vel_b[:, :2].unbind(-1)
+    along = vx * delta.cos() - vy * delta.sin()
+    # A freshly zeroed average is no evidence for precision.
+    ready = (term.elapsed / .8).clamp(0., 1.)
+    progress = ((along - .30) / .20).clamp(0., 1.)
+    neutral = (env.command_manager.get_command("head_pose") == 0).all(dim=1)
+    good = term.straight & neutral & (delta.cos() > 0.) & (vx > .30) & torch.isfinite(bias)
+    running = level_head_running_reward(env, fine_width_deg=10., fine_weight=.65)
+    flight = running_flight_phase_reward(env, **flight_params)
+    score = ready * progress * (running + 3. * flight) / (1. + (bias / width).square())
+    return torch.where(good & torch.isfinite(score), score, 0.)
+
+
 def head_ground_contact_near_standing(
     env: ManagerBasedRlEnv,
     sensor_name: str = "head_ground_contact",

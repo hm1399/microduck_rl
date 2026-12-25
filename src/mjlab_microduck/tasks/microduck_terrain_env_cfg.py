@@ -1,0 +1,93 @@
+"""Transfer the final symmetric flat walker to low, bidirectional terrain."""
+from copy import deepcopy
+from dataclasses import dataclass
+
+import mujoco
+import numpy as np
+from mjlab.terrains import BoxFlatTerrainCfg
+from mjlab.terrains.terrain_generator import (
+    SubTerrainCfg, TerrainGeneratorCfg, TerrainGeometry, TerrainOutput,
+)
+
+from mjlab_microduck.terrain import deck
+from .microduck_velocity_env_cfg import (
+    MicroduckVelocitySymRlCfg, include_nominal_latency, make_microduck_velocity_sym_env_cfg,
+)
+from .microduck_velstand_env_cfg import _collapse_curricula_to_final
+
+
+@dataclass(kw_only=True)
+class WalkStripCfg(SubTerrainCfg):
+    """Flat start, then either ramps or low boards across the walking direction."""
+
+    grade: float = 0.0
+    rise: float = 0.0
+
+    def function(self, difficulty, spec, rng):
+        del difficulty, rng
+        length, width = self.size
+        center = length / 2
+        body = spec.body("terrain")
+        surfaces = []
+
+        def add(x0, z0, x1, z1):
+            if x1 < x0:
+                x0, z0, x1, z1 = x1, z1, x0, z0
+            box = deck(center + x0, z0, center + x1, z1, width, width / 2)
+            geom = body.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, **box)
+            surfaces.append(TerrainGeometry(geom=geom))
+
+        # Uniform random yaw makes both approach angles and crossing feet vary.
+        start = 0.22
+        add(-start, 0, start, 0)
+        for sign in (-1, 1):
+            x = start
+            if self.grade:
+                # Opposite signs on either side of the spawn. Each pair
+                # returns to ground level, including at the patch boundary.
+                for distance in (0.4, 0.6, 0.5):
+                    height = sign * self.grade * distance
+                    mid, end = x + distance, x + 2 * distance
+                    add(sign * x, 0, sign * mid, height)
+                    add(sign * mid, height, sign * end, 0)
+                    x = end
+            else:
+                for index, span in enumerate((0.18, 0.16, 0.22, 0.18, 0.20, 0.24, 0.16)):
+                    z = sign * self.rise if index % 2 == 0 else 0.0
+                    add(sign * x, z, sign * (x + span), z)
+                    x += span
+            add(sign * x, 0, sign * center, 0)
+        return TerrainOutput(origin=np.array([center, width / 2, 0.0]), geometries=surfaces)
+
+
+def make_microduck_terrain_env_cfg(play: bool = False):
+    cfg = make_microduck_velocity_sym_env_cfg(play=play)
+    _collapse_curricula_to_final(cfg)
+    if not play:
+        include_nominal_latency(cfg)
+    # mjlab uses one column per type in curriculum mode. There is just one
+    # row and no level advancement or state to lose across Colab sessions.
+    cfg.scene.terrain.terrain_type = "generator"
+    cfg.scene.terrain.max_init_terrain_level = 0
+    cfg.scene.terrain.terrain_generator = TerrainGeneratorCfg(
+        seed=42, size=(14.0, 14.0), border_width=2.0,
+        curriculum=True, num_rows=1, num_cols=5,
+        sub_terrains={
+            "flat": BoxFlatTerrainCfg(proportion=4),
+            "grade03": WalkStripCfg(proportion=3, grade=0.03),
+            "grade06": WalkStripCfg(proportion=3, grade=0.06),
+            "boards04": WalkStripCfg(proportion=3, rise=0.004),
+            "boards08": WalkStripCfg(proportion=3, rise=0.008),
+        },
+    )
+    # Keep the old solver, contact stiffness and DR. Leave room for two
+    # simultaneous box contacts per foot without changing the spawn height.
+    cfg.sim.nconmax = max(80, cfg.sim.nconmax or 0)
+    cfg.events["reset_base"].params["pose_range"]["x"] = (-0.1, 0.1)
+    return cfg
+
+
+MicroduckTerrainRlCfg = deepcopy(MicroduckVelocitySymRlCfg)
+MicroduckTerrainRlCfg.experiment_name = "microduck_terrain_walk"
+MicroduckTerrainRlCfg.run_name = "microduck_terrain_walk"
+MicroduckTerrainRlCfg.max_iterations = 2000

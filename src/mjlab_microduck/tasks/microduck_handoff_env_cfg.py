@@ -12,7 +12,9 @@ from mjlab_microduck.robot.microduck_constants import MICRODUCK_STANDUP_ROBOT_CF
 from mjlab_microduck.skill_contract import CONTROL_DT, JOINTS, RUN_SPEED
 
 from . import mdp
-from .microduck_velocity_env_cfg import MicroduckRunLevelRlCfg, make_microduck_run_level_env_cfg
+from .microduck_velocity_env_cfg import (
+    MicroduckRunLevelRlCfg, include_nominal_latency, make_microduck_run_level_env_cfg,
+)
 
 
 def load_walk_starts(path: Path):
@@ -284,19 +286,7 @@ def make_run_stop_v2_env_cfg(play=False):
     """Isolate 0..6 physics-step actuator lag and 0..1 joint_vel lag coverage from Run-Handoff."""
     cfg = make_handoff_env_cfg(play=play)
     if not play:
-        robot_cfg = cfg.scene.entities["robot"]
-        act = deepcopy(robot_cfg.articulation.actuators[0])
-        act.delay_min_lag = 0
-        act.delay_max_lag = 6
-        act.delay_update_period = 200
-        act.delay_per_env_phase = True
-        robot_cfg.articulation.actuators = (act, *robot_cfg.articulation.actuators[1:])
-
-        jvel = deepcopy(cfg.observations["actor"].terms["joint_vel"])
-        jvel.delay_min_lag = 0
-        jvel.delay_max_lag = 1
-        jvel.delay_update_period = 64
-        cfg.observations["actor"].terms["joint_vel"] = jvel
+        include_nominal_latency(cfg)
     return cfg
 
 
@@ -350,3 +340,64 @@ def make_run_stop_v5_env_cfg(play=False):
 
 RunStopV5RlCfg = deepcopy(RunStopV4RlCfg)
 RunStopV5RlCfg.experiment_name = RunStopV5RlCfg.run_name = "microduck_run_stop_v5"
+
+
+class RunBiasCommand(WalkHandoffCommand):
+    """Track signed turn bias for scoring only, without changing the command."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.previous_yaw = torch.zeros_like(self.start_heading)
+        self.rate = torch.zeros_like(self.start_heading)
+        self.bias = torch.zeros_like(self.start_heading)
+        self.elapsed = torch.zeros_like(self.start_heading)
+
+    def reset(self, env_ids):
+        info = super().reset(env_ids)
+        for state in (self.previous_yaw, self.rate, self.bias, self.elapsed):
+            state[env_ids] = 0.
+        return info
+
+    def next_rates(self, yaw):
+        delta = yaw - self.previous_yaw
+        velocity = torch.atan2(delta.sin(), delta.cos()) / self._env.step_dt
+        alpha = self._env.step_dt / (.40 + self._env.step_dt)
+        rate = torch.lerp(self.rate, velocity, alpha)
+        return rate, torch.lerp(self.bias, rate, alpha)
+
+    def _update_command(self):
+        # Reward runs before the command manager advances. Peek at next_rates
+        # in the reward and commit it exactly once in this hook.
+        was_straight = self.straight.clone()
+        super()._update_command()
+        yaw = self.robot.data.heading_w
+        rate, bias = self.next_rates(yaw)
+        keep = was_straight & self.straight & torch.isfinite(bias)
+        self.rate.copy_(torch.where(keep, rate, 0.))
+        self.bias.copy_(torch.where(keep, bias, 0.))
+        self.elapsed.copy_(torch.where(keep, self.elapsed + self._env.step_dt, 0.))
+        self.previous_yaw.copy_(yaw)
+
+
+@dataclass(kw_only=True)
+class RunBiasCommandCfg(WalkHandoffCommandCfg):
+    def build(self, env):
+        if not 0 < self.walk_fraction < 1:
+            raise ValueError("Keep both ordinary and walking resets")
+        return RunBiasCommand(self, env)
+
+
+def make_run_bias_env_cfg(play=False):
+    """Keep the v5 walker bank and delays. Change only the straight-run score."""
+    cfg = make_run_stop_v5_env_cfg(play=play)
+    if not play:
+        cfg.commands["twist"] = RunBiasCommandCfg(**vars(cfg.commands["twist"]))
+        cfg.rewards["stable_run_direction"] = RewardTermCfg(
+            func=mdp.stable_run_direction, weight=1.0,
+            params={"width": .08, "flight_params": deepcopy(cfg.rewards["running_flight_phase"].params)},
+        )
+    return cfg
+
+
+RunBiasRlCfg = deepcopy(RunStopV5RlCfg)
+RunBiasRlCfg.experiment_name = RunBiasRlCfg.run_name = "microduck_run_bias"

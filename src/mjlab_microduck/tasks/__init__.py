@@ -52,6 +52,7 @@ class MicroduckOnPolicyRunner(VelocityOnPolicyRunner):
 
 
 from .microduck_velocity_env_cfg import (
+    include_nominal_latency,
     make_microduck_velocity_env_cfg,
     make_microduck_velocity_sym_env_cfg,
     make_microduck_run_sym_env_cfg,
@@ -61,6 +62,7 @@ from .microduck_velocity_env_cfg import (
     MicroduckVelocitySymRlCfg,
     MicroduckRunSymRlCfg,
 )
+from .microduck_terrain_env_cfg import MicroduckTerrainRlCfg, make_microduck_terrain_env_cfg
 from .microduck_handoff_env_cfg import (
     HandoffRlCfg,
     RunLineRlCfg,
@@ -69,6 +71,7 @@ from .microduck_handoff_env_cfg import (
     RunStopV3RlCfg,
     RunStopV4RlCfg,
     RunStopV5RlCfg,
+    RunBiasRlCfg,
     make_handoff_env_cfg,
     make_run_line_env_cfg,
     make_run_stop_env_cfg,
@@ -76,6 +79,7 @@ from .microduck_handoff_env_cfg import (
     make_run_stop_v3_env_cfg,
     make_run_stop_v4_env_cfg,
     make_run_stop_v5_env_cfg,
+    make_run_bias_env_cfg,
 )
 from .microduck_stand_env_cfg import (
     make_microduck_v4_stand_env_cfg,
@@ -207,6 +211,14 @@ register_mjlab_task(
 )
 
 register_mjlab_task(
+    task_id="Mjlab-Velocity-Sym-Rough-MicroDuck",
+    env_cfg=make_microduck_terrain_env_cfg(),
+    play_env_cfg=make_microduck_terrain_env_cfg(play=True),
+    rl_cfg=MicroduckTerrainRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
     task_id="Mjlab-Run-Sym-Flat-MicroDuck",
     env_cfg=make_microduck_run_sym_env_cfg(),
     play_env_cfg=make_microduck_run_sym_env_cfg(play=True),
@@ -275,6 +287,14 @@ register_mjlab_task(
     env_cfg=make_run_stop_v5_env_cfg(),
     play_env_cfg=make_run_stop_v5_env_cfg(play=True),
     rl_cfg=RunStopV5RlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-Run-Bias-Flat-MicroDuck",
+    env_cfg=make_run_bias_env_cfg(),
+    play_env_cfg=make_run_bias_env_cfg(play=True),
+    rl_cfg=RunBiasRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
@@ -711,6 +731,7 @@ _BL_ALLCOLLISIONS = MICRODUCK_ALLCOLLISIONS_BACKLASH_ROBOT_CFG
 _BACKLASH_TASKS = (
     ("Mjlab-Velocity-Flat-Backlash-MicroDuck", make_microduck_velocity_env_cfg, {}, MicroduckRlCfg, _BL_WALK),
     ("Mjlab-Velocity-Rough-Backlash-MicroDuck", make_microduck_velocity_env_cfg, {"rough": True}, MicroduckRlCfg, _BL_WALK),
+    ("Mjlab-Velocity-Sym-Rough-Backlash-MicroDuck", make_microduck_terrain_env_cfg, {}, MicroduckTerrainRlCfg, _BL_WALK),
     ("Mjlab-VelStand-Flat-Backlash-MicroDuck", make_microduck_velstand_env_cfg, {}, MicroduckVelStandRlCfg, _BL_ALLCOLLISIONS),
     ("Mjlab-VelStand-Rough-Backlash-MicroDuck", make_microduck_velstand_env_cfg, {"rough": True}, MicroduckVelStandRlCfg, _BL_ALLCOLLISIONS),
     ("Mjlab-StandUp-Flat-Backlash-MicroDuck", make_microduck_standup_env_cfg, {}, MicroduckStandUpRlCfg, _BL_GROUNDCONTACT),
@@ -728,9 +749,14 @@ _BACKLASH_TASKS = (
     ("Mjlab-RollerSlope-Flat-Backlash-MicroDuck", make_microduck_roller_slope_env_cfg, {}, MicroduckRollerSlopeRlCfg, _BL_ROLLERS),
 )
 for _task_id, _make_cfg, _kw, _rl_cfg, _robot_cfg in _BACKLASH_TASKS:
+    _train_cfg = make_backlash_variant(_make_cfg(**_kw), _robot_cfg)
+    if _make_cfg is make_microduck_terrain_env_cfg:
+        # The model swap above also swaps in a fresh actuator. Keep the
+        # same lag envelope for an apples-to-apples backlash comparison.
+        include_nominal_latency(_train_cfg)
     register_mjlab_task(
         task_id=_task_id,
-        env_cfg=make_backlash_variant(_make_cfg(**_kw), _robot_cfg),
+        env_cfg=_train_cfg,
         play_env_cfg=make_backlash_variant(_make_cfg(play=True, **_kw), _robot_cfg),
         rl_cfg=_rl_cfg,
         runner_cls=MicroduckOnPolicyRunner,
