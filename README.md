@@ -184,6 +184,18 @@ The switch is opt-in and does not enable head correction. Add the same flag
 to `scripts/validate_skill_chain.py` to require this transition in all eight
 trials. This experiment is limited to the simulator.
 
+For a separate **closed-loop simulator** trial, use the Run-Stop v5
+`model_1250.onnx` export and add `--track-run-line --timed-run-stop` to the
+same inference or chain command. Only a straight 0.50 m/s request with all
+other command slots zero enables tracking. It ramps from rest over one
+second, uses simulated trunk position and heading to adjust the actor's
+twist, and blends direct and reflected predictions from the same observation.
+The router keeps the requested twist. Releasing or steering cancels tracking
+immediately. A reset discards the course. Both timing profiles retain the
+normal actor and actuator delays. The separate pose feedback has no simulated
+localization error or delay. Score this mode separately from the raw policy.
+It does not change the exported network, the default viewer or hardware.
+
 ### Backlash variants
 
 Every main task has a **Backlash** twin that trains on a model with ±1° of gear

@@ -27,6 +27,7 @@ from mjlab_microduck.skill_contract import (
     ACTION_SCALE, DECIMATION, DT, HOME, JOINTS, RUN_SPEED, SKILLS, RunStop, SkillGate,
     TrainingLatency, check_session,
 )
+from mjlab_microduck.sim.run_line import RunLine, check_runner
 
 MICRODUCK_XML = "src/mjlab_microduck/robot/microduck/scene.xml"
 # MICRODUCK_XML = "src/mjlab_microduck/robot/microduck/scene_ramps.xml"
@@ -271,6 +272,7 @@ SITSTAND_RISE_TIMEOUT_TICKS = 150  # 3.0 s @ 50 Hz; matches rise acceptance dead
 class PolicyInference:
     skill_gate = None
     latency = None
+    run_line = None
     is_sitstand = False
     _sitstand_rise_ticks = 0
 
@@ -284,11 +286,17 @@ class PolicyInference:
                  roulade_onnx_path=None,
                  kick_duration=3.0, roulade_duration=2.0,
                  auto_recover=False, running_onnx_path=None,
-                 level_run_head=False, skill_profile=None, latency_seed=42, timed_run_stop=False):
+                 level_run_head=False, skill_profile=None, latency_seed=42, timed_run_stop=False,
+                 track_run_line=False):
         if timed_run_stop and (skill_profile not in ("nominal", "latency") or level_run_head
                                or not running_onnx_path or not auto_recover):
             raise ValueError("Timed stopping needs an unassisted skill profile, running and auto-recovery")
         self.timed_run_stop = timed_run_stop
+        if track_run_line:
+            if not timed_run_stop:
+                raise ValueError("--track-run-line requires --timed-run-stop")
+            check_runner(running_onnx_path)
+            self.run_line = RunLine()
         self._run_stop = None
         self.bam_ctrl = bam_ctrl  # bam.mujoco.MujocoController (None = legacy position actuators)
         self.model = model
@@ -431,8 +439,8 @@ class PolicyInference:
         if not self.walking_session and not self.standing_session and not self.is_sitstand:
             raise ValueError("At least one of --walking, --standing or --sitstand must be provided")
 
-        # Determine initial active session and policy
-        if self.walking_session:
+        # Start the line-following viewer at rest, just like its replay and reset.
+        if self.walking_session and not track_run_line:
             self.current_policy = "walking"
             self.ort_session = self.walking_session
         elif self.standing_session:
@@ -580,8 +588,12 @@ class PolicyInference:
             print(f"[skills] {skill_profile} | head compensation={level_run_head}")
             if timed_run_stop:
                 print("[skills] timed run stop enabled for straight 0.50 m/s runs")
+            if track_run_line:
+                print("[skills] simulation line tracking enabled (MuJoCo pose + mirrored inference)")
 
     def reset_skill_state(self):
+        if self.run_line is not None:
+            self.run_line.reset()
         if self.skill_gate is not None:
             self.skill_gate = SkillGate()
         if self.latency is not None:
@@ -607,6 +619,7 @@ class PolicyInference:
 
     def skill_status(self):
         return dict(active="recovering" if self.recovering_from_fall else self.current_policy,
+                    line_tracking=self.run_line is not None and self.run_line.active,
                     requested_run=self.run_requested, waiting=bool(self.skill_gate and self.skill_gate.waiting),
                     reason=self.skill_gate.reason if self.skill_gate else "",
                     profile=self.skill_profile, head_assist=self.level_run_head)
@@ -626,6 +639,8 @@ class PolicyInference:
         """
         if self.new_cmd_obs:
             if self.behavior_mode is not None:
+                if self.run_line is not None:
+                    self.run_line.reset()
                 # Kick/roulade were trained with an all-zero 13D command
                 # (twist ~0, head/body slots zero-padded) — feeding stale
                 # head/body commands would be out-of-distribution.
@@ -647,6 +662,9 @@ class PolicyInference:
             if not (self.current_policy == "sit" and self.is_sitstand):
                 cmd[7:13] = self.body_cmd  # [x, y, z, roll, pitch, yaw]
             self.command = cmd
+            if (self.run_line is not None and self.run_line.active
+                    and not self.run_line.eligible(self.current_policy, cmd)):
+                self.run_line.reset()
             return
 
         # Legacy 3D command
@@ -1151,6 +1169,16 @@ class PolicyInference:
         """Run policy inference and return action."""
         correction = self._run_head_correction()
         obs = self.get_observations()
+        line = self.run_line
+        if line is not None:
+            q = self._trunk_qpos_adr
+            mode = "recovering" if self.recovering_from_fall else self.current_policy
+            line.update(mode, self.command, self.data.qpos[q:q+7])
+            if line.active:
+                if self.ort_session is not self.running_session:
+                    raise RuntimeError("Line tracker requires the active running session")
+                # Keep the router's original command intact for releases and turns.
+                obs[-13:-10] = line.twist
         if self.latency is not None:
             obs = self.latency.observe(obs)
         if self.skill_gate is not None and (obs.shape != (61,) or not np.isfinite(obs).all()):
@@ -1160,7 +1188,10 @@ class PolicyInference:
             obs[-self.command.size + 4] = -0.6 * correction
         obs_batch = obs.reshape(1, -1)
         session = self.ort_session
-        action = session.run([session.get_outputs()[0].name], {session.get_inputs()[0].name: obs_batch})[0]
+        if line is not None and line.active:
+            action = line.predict(session, obs_batch)
+        else:
+            action = session.run([session.get_outputs()[0].name], {session.get_inputs()[0].name: obs_batch})[0]
         action = action.squeeze(0).astype(np.float32)
         if self.skill_gate is not None and (action.shape != (14,) or not np.isfinite(action).all()):
             raise ValueError("Invalid skill action")
@@ -1533,6 +1564,8 @@ def main():
                         help="Validate the MicroDuck skill contract and gate unsafe transitions")
     parser.add_argument("--timed-run-stop", action="store_true",
                         help="Test delayed standing takeover on release from a straight 0.50 m/s run")
+    parser.add_argument("--track-run-line", action="store_true",
+                        help="Sim only: track a straight 0.50 m/s run using MuJoCo pose (v5 1250, timed stop)")
     parser.add_argument("--level-run-head", action="store_true",
                         help="Sim-only forward head compensation for Run-Sym v1 at 0.4-0.5 m/s")
     parser.add_argument("--run-speed", type=float, default=0.50, help="Maximum forward command for --running")
@@ -1624,6 +1657,8 @@ def main():
 
     if args.running and not (0 < args.run_speed <= 1.05):
         parser.error("--run-speed must be in (0, 1.05]")
+    if args.track_run_line and args.run_speed != RUN_SPEED:
+        parser.error("--track-run-line requires --run-speed 0.50")
     if not args.walking and not args.standing and not args.sitstand:
         parser.error("At least one of --walking, --standing or --sitstand must be provided")
     if args.sitstand and not args.new_cmd_obs:
@@ -1720,6 +1755,7 @@ def main():
         running_onnx_path=args.running,
         level_run_head=args.level_run_head,
         timed_run_stop=args.timed_run_stop,
+        track_run_line=args.track_run_line,
         skill_profile=args.skill_profile,
         action_scale=args.action_scale,
         delay_min_lag=delay_min_lag,
@@ -2320,6 +2356,9 @@ def main():
                         f"yaw={avg_yaw:+.2f}/{cmd_yaw:+.2f} rad/s   "
                         f"trunk_z={trunk_z*1000:.1f} mm"
                     )
+                    if policy.run_line is not None and policy.run_line.active:
+                        line = policy.run_line
+                        print(f"[line] actor twist={np.round(line.twist, 3)}  mirror={line.mirror_weight:.3f}")
 
                 if csv_data is not None:
                     obs = policy.get_observations()

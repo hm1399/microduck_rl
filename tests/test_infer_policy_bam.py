@@ -558,3 +558,72 @@ def test_legacy_one_way_sit_never_arms_sitstand_rise_guard(sitstand_policy):
     p.toggle_sit()
     p.toggle_sit()
     assert p._sitstand_rise_ticks == 0 and p.current_policy == "standing"
+
+
+def test_line_tracking_needs_timed_stop_and_verified_model(ip, tmp_path):
+    with pytest.raises(ValueError, match="timed-run-stop"):
+        ip.PolicyInference(None, None, track_run_line=True)
+    bad = tmp_path / "model_1250.onnx"
+    bad.write_bytes(b"wrong")
+    with pytest.raises(ValueError, match="1250"):
+        ip.PolicyInference(None, None, running_onnx_path=bad, auto_recover=True,
+                           skill_profile="latency", timed_run_stop=True, track_run_line=True)
+
+
+@pytest.mark.parametrize("lag", [False, True])
+def test_line_tracking_observations_history_and_release(ip, timed_policy, lag):
+    from unittest.mock import Mock
+    from mjlab_microduck.bilateral import OBS_PERM, OBS_SIGN, JOINT_PERM, JOINT_SIGN
+
+    p = timed_policy
+    p.level_run_head = False
+    p.skill_profile = "latency" if lag else "nominal"
+    p.run_line = ip.RunLine()
+    p.latency = ip.TrainingLatency(42) if lag else None
+    p.ort_session = p.running_session = Mock()
+    p.ort_session.get_inputs.return_value = [Mock(name="obs")]
+    p.ort_session.get_outputs.return_value = [Mock(name="action")]
+    action = np.arange(14, dtype=np.float32)[None, :]
+    p.ort_session.run.return_value = [action]
+    p.get_observations = lambda: np.r_[np.arange(48, dtype=np.float32), p.command]
+    actual = p.infer()
+    calls = p.ort_session.run.call_args_list
+    assert len(calls) == 2
+    first, second = [next(iter(call.args[1].values())) for call in calls]
+    np.testing.assert_allclose(first[0, 48:51], [.01, 0, 0])
+    np.testing.assert_allclose(second, first[:, OBS_PERM] * OBS_SIGN)
+    np.testing.assert_allclose(actual, .5 * (action + action[:, JOINT_PERM] * JOINT_SIGN)[0])
+    np.testing.assert_array_equal(p.last_action, actual)
+    np.testing.assert_array_equal(p.command, [.5] + [0] * 12)
+    p.data.qpos[1] += .05
+    for _ in range(5):
+        p.set_vel_cmd(.5, run=True)
+    p.infer()
+    assert p.run_line.twist[0] == pytest.approx(.02)
+    assert p.run_line.twist[2] < 0
+    assert not lag or p.latency.tick == 2
+    assert p.skill_status()["line_tracking"]
+    p.set_vel_cmd(0)
+    assert not p.run_line.active and p.current_policy == "braking"
+    p.infer()
+    assert not next(iter(p.ort_session.run.call_args.args[1].values()))[0, 48:].any()
+    np.testing.assert_array_equal(p.last_action, action[0])
+
+
+def test_line_tracking_reset_on_override_or_recovery(ip, timed_policy):
+    p = timed_policy
+    p.run_line = ip.RunLine()
+    for speed, yaw, run in [(.5, .3, True), (.35, 0, False), (-.2, 0, True)]:
+        p.set_vel_cmd(.5, run=True)
+        p.run_line.update(p.current_policy, p.command, p.data.qpos)
+        assert p.run_line.active
+        p.set_vel_cmd(speed, 0., yaw, run=run)
+        assert not p.run_line.active
+    p.set_vel_cmd(.5, run=True)
+    p.run_line.update(p.current_policy, p.command, p.data.qpos)
+    p.data.qpos[2] = .07
+    p.update_auto_recover()
+    assert p.recovering_from_fall and not p.run_line.active
+    p.run_line.update("running", np.r_[.5, np.zeros(12)], p.data.qpos)
+    p.reset_skill_state()
+    assert not p.run_line.active
