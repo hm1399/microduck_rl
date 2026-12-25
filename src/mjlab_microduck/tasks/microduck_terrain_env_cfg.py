@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import mujoco
 import numpy as np
 import torch
+from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.terrains import BoxFlatTerrainCfg
 from mjlab.terrains.terrain_generator import (
     SubTerrainCfg, TerrainGeneratorCfg, TerrainGeometry, TerrainOutput,
@@ -139,3 +140,40 @@ def make_microduck_terrain_v2_env_cfg(play: bool = False):
 
 MicroduckTerrainV2RlCfg = deepcopy(MicroduckTerrainRlCfg)
 MicroduckTerrainV2RlCfg.experiment_name = MicroduckTerrainV2RlCfg.run_name = "microduck_terrain_walk_v2"
+
+
+class TerrainStraightForwardCommand(TerrainReverseCommand):
+    """Record heading on each resample so straight forward walking can be scored without affecting reverse/turn."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.start_heading = torch.zeros(self.num_envs, device=self.device)
+
+    def _resample_command(self, env_ids):
+        super()._resample_command(env_ids)
+        self.start_heading[env_ids] = self.robot.data.heading_w[env_ids]
+
+
+@dataclass(kw_only=True)
+class TerrainStraightForwardCommandCfg(TerrainReverseCommandCfg):
+    def build(self, env):
+        if not 0. < self.reverse_fraction < 1. or self.init_velocity_prob != 0.:
+            raise ValueError("Keep ordinary draws and start from the unmodified reset velocity")
+        return TerrainStraightForwardCommand(self, env)
+
+
+def make_microduck_terrain_v3_env_cfg(play: bool = False):
+    """Keep v2's reverse rehearsal and terrain intact; add forward-only straight_walk_progress (w=1.5, 12 deg)."""
+    cfg = make_microduck_terrain_v2_env_cfg(play=play)
+    if not play:
+        cfg.commands["twist"] = TerrainStraightForwardCommandCfg(**vars(cfg.commands["twist"]))
+        cfg.rewards["straight_walk_progress"] = RewardTermCfg(
+            func=mdp.straight_walk_progress,
+            weight=1.5,
+            params={"width_deg": 12.0},
+        )
+    return cfg
+
+
+MicroduckTerrainV3RlCfg = deepcopy(MicroduckTerrainV2RlCfg)
+MicroduckTerrainV3RlCfg.experiment_name = MicroduckTerrainV3RlCfg.run_name = "microduck_terrain_walk_v3"

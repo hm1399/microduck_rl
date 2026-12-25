@@ -10,16 +10,19 @@ from mjlab.terrains.terrain_generator import TerrainGenerator
 
 from mjlab_microduck.tasks import MicroduckOnPolicyRunner
 from mjlab_microduck.robot.microduck_constants import get_backlash_spec, get_standup_spec, get_walk_spec
+from mjlab_microduck.tasks import mdp as terrain_mdp
 from mjlab_microduck.tasks.microduck_terrain_env_cfg import (
-    TerrainReverseCommand, TerrainReverseCommandCfg, WalkStripCfg, make_microduck_terrain_env_cfg,
+    TerrainReverseCommand, TerrainReverseCommandCfg, TerrainStraightForwardCommandCfg,
+    WalkStripCfg, make_microduck_terrain_env_cfg,
 )
 from mjlab_microduck.terrain import deck
 
 TASK = "Mjlab-Velocity-Sym-Rough-MicroDuck"
 V2 = "Mjlab-Velocity-Sym-Rough-V2-MicroDuck"
+V3 = "Mjlab-Velocity-Sym-Rough-V3-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2])
+@pytest.mark.parametrize("task", [TASK, V2, V3])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -37,7 +40,7 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     record, = parsed
     cfg = record["args"]
     assert record["task_id"] == task
-    assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task == V2)
+    assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task in (V2, V3))
     assert cfg.env.scene.num_envs == envs and cfg.agent.max_iterations == iterations
     assert cfg.agent.resume and cfg.agent.load_checkpoint == "base_ckpt.pt"
     strips = cfg.env.scene.terrain.terrain_generator.sub_terrains
@@ -204,3 +207,66 @@ def test_ground_contact_shells_arrest_inverted_drop():
                 other_contacts.add(model.body(model.geom_bodyid[b if a == floor else a]).name)
     assert other_contacts.intersection({"neck", "neck_pitch", "yaw_roll_motion", "jaw_soft"})
     assert min_z > 0 and np.isfinite(data.qpos).all()
+
+
+def test_v3_single_factor_straight_walk_progress_and_contract():
+    v2, v3 = load_env_cfg(V2), load_env_cfg(V3)
+    v3_play = load_env_cfg(V3, play=True)
+    assert isinstance(v3.commands["twist"], TerrainStraightForwardCommandCfg)
+    assert vars(v3.commands["twist"]) == vars(v2.commands["twist"])
+    assert not isinstance(v3_play.commands["twist"], TerrainReverseCommandCfg)
+    assert set(v3.rewards) == set(v2.rewards) | {"straight_walk_progress"}
+    assert "straight_walk_progress" not in v3_play.rewards
+    for k, term in v2.rewards.items():
+        assert v3.rewards[k].weight == term.weight
+        assert v3.rewards[k].func is term.func
+    sw = v3.rewards["straight_walk_progress"]
+    assert sw.func is terrain_mdp.straight_walk_progress and sw.weight == 1.5 and sw.params == {"width_deg": 12.0}
+    assert load_rl_cfg(V3).experiment_name == "microduck_terrain_walk_v3"
+    assert load_rl_cfg(V3).max_iterations == 2000
+    bl = load_env_cfg("Mjlab-Velocity-Sym-Rough-V3-Backlash-MicroDuck")
+    assert bl.scene.entities["robot"].spec_fn is get_backlash_spec
+    act = bl.scene.entities["robot"].articulation.actuators[0]
+    assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
+
+
+def test_straight_walk_progress_gating():
+    import math
+    n = 8
+    cmd = torch.tensor([
+        [0.30, 0.0, 0.0],   # 0: perfect aligned forward -> 1.0
+        [0.30, 0.0, 0.0],   # 1: 12 deg yaw drift -> strictly < row 0
+        [0.30, 0.0, 0.0],   # 2: -12 deg yaw drift -> symmetric with row 1
+        [-0.20, 0.0, 0.0],  # 3: reverse -> 0.0
+        [0.0, 0.20, 0.0],   # 4: strafe -> 0.0
+        [0.25, 0.0, 0.80],  # 5: turning -> 0.0
+        [0.30, 0.0, 0.0],   # 6: parked (vx=0) -> 0.0
+        [0.30, 0.0, 0.0],   # 7: non-forward bucket -> 0.0
+    ])
+    is_fwd = torch.tensor([True, True, True, False, False, False, True, False])
+    headings = torch.tensor([0.0, math.radians(12.0), -math.radians(12.0), 0.0, 0.0, 0.0, 0.0, 0.0])
+    vel_b = torch.tensor([
+        [0.30, 0.0, 0.0],
+        [0.30, 0.0, 0.0],
+        [0.30, 0.0, 0.0],
+        [-0.20, 0.0, 0.0],
+        [0.0, 0.20, 0.0],
+        [0.25, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.30, 0.0, 0.0],
+    ])
+    term = SimpleNamespace(command=cmd, is_forward_env=is_fwd, start_heading=torch.zeros(n))
+    data = SimpleNamespace(
+        heading_w=headings,
+        root_link_lin_vel_b=vel_b,
+        root_link_pos_w=torch.tensor([[0.0, 0.0, 0.115]]).repeat(n, 1),
+        projected_gravity_b=torch.tensor([[0.0, 0.0, -1.0]]).repeat(n, 1),
+    )
+    class _Scene(dict):
+        terrain = SimpleNamespace(env_origins=torch.zeros(n, 3))
+    env = SimpleNamespace(scene=_Scene(robot=SimpleNamespace(data=data)), command_manager=SimpleNamespace(get_term=lambda _: term))
+    sc = terrain_mdp.straight_walk_progress(env, width_deg=12.0)
+    assert sc[0].item() == pytest.approx(1.0, abs=1e-5)
+    assert 0.0 < sc[1].item() < sc[0].item()
+    assert sc[1].item() == pytest.approx(sc[2].item(), abs=1e-5)
+    assert (sc[3:] == 0.0).all()

@@ -6832,6 +6832,32 @@ def straight_run_progress(env: ManagerBasedRlEnv, width_deg: float = 18.) -> tor
     return torch.where(good, (aligned * forward * tracking).nan_to_num(), 0.)
 
 
+def straight_walk_progress(env: ManagerBasedRlEnv, width_deg: float = 12.) -> torch.Tensor:
+    """Credit forward movement along the resampled heading only for straight forward walking."""
+    if not 0. < width_deg <= 90.:
+        raise ValueError("Invalid straight-walk heading width")
+    data = env.scene[_DEFAULT_ASSET_CFG.name].data
+    term = env.command_manager.get_term("twist")
+    delta = data.heading_w - term.start_heading
+    vx, vy = data.root_link_lin_vel_b[:, :2].unbind(-1)
+    along = vx * delta.cos() - vy * delta.sin()
+    cmd = term.command
+    target = cmd[:, 0].clamp_min(0.25)
+    forward = ((along - 0.08) / (target - 0.08)).clamp(0., 1.)
+    aligned = torch.exp((delta.cos() - 1.) / (1. - math.cos(math.radians(width_deg))))
+    tracking = torch.exp(-((along - target) / 0.18).square())
+    height = data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+    upright = (height > 0.09) & (-data.projected_gravity_b[:, 2] > math.cos(math.radians(25)))
+    straight_fwd = (
+        term.is_forward_env
+        & (cmd[:, 0] >= 0.25)
+        & (cmd[:, 1].abs() < 1e-4)
+        & (cmd[:, 2].abs() < 1e-4)
+    )
+    good = straight_fwd & upright & (along > 0.08)
+    return torch.where(good, (aligned * forward * tracking).nan_to_num(), 0.)
+
+
 def straight_run_precision(env: ManagerBasedRlEnv, width_deg: float = 4.) -> torch.Tensor:
     """Reward sustained alignment only while making upright, forward progress."""
     if not 0. < width_deg <= 90.:
