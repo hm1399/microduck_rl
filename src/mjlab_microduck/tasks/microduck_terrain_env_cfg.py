@@ -177,3 +177,16 @@ def make_microduck_terrain_v3_env_cfg(play: bool = False):
 
 MicroduckTerrainV3RlCfg = deepcopy(MicroduckTerrainV2RlCfg)
 MicroduckTerrainV3RlCfg.experiment_name = MicroduckTerrainV3RlCfg.run_name = "microduck_terrain_walk_v3"
+
+
+def make_microduck_terrain_v4_env_cfg(play: bool = False):
+    """Keep v3 verbatim (reverse rehearsal, 5 terrains, delay envelope, straight_walk_progress); isolate 4x mirror loss."""
+    return make_microduck_terrain_v3_env_cfg(play=play)
+
+
+MicroduckTerrainV4RlCfg = deepcopy(MicroduckTerrainV3RlCfg)
+MicroduckTerrainV4RlCfg.experiment_name = MicroduckTerrainV4RlCfg.run_name = "microduck_terrain_walk_v4"
+MicroduckTerrainV4RlCfg.algorithm.symmetry_cfg = {
+    **MicroduckTerrainV4RlCfg.algorithm.symmetry_cfg,
+    "mirror_loss_coeff": 2.0,
+}

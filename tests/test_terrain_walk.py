@@ -20,9 +20,10 @@ from mjlab_microduck.terrain import deck
 TASK = "Mjlab-Velocity-Sym-Rough-MicroDuck"
 V2 = "Mjlab-Velocity-Sym-Rough-V2-MicroDuck"
 V3 = "Mjlab-Velocity-Sym-Rough-V3-MicroDuck"
+V4 = "Mjlab-Velocity-Sym-Rough-V4-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -40,7 +41,7 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     record, = parsed
     cfg = record["args"]
     assert record["task_id"] == task
-    assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task in (V2, V3))
+    assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task in (V2, V3, V4))
     assert cfg.env.scene.num_envs == envs and cfg.agent.max_iterations == iterations
     assert cfg.agent.resume and cfg.agent.load_checkpoint == "base_ckpt.pt"
     strips = cfg.env.scene.terrain.terrain_generator.sub_terrains
@@ -270,3 +271,31 @@ def test_straight_walk_progress_gating():
     assert 0.0 < sc[1].item() < sc[0].item()
     assert sc[1].item() == pytest.approx(sc[2].item(), abs=1e-5)
     assert (sc[3:] == 0.0).all()
+
+
+def test_v4_single_factor_mirror_loss_and_contract():
+    from mjlab_microduck.tasks.symmetry import SYMMETRY_CFG
+
+    v3, v4 = load_env_cfg(V3), load_env_cfg(V4)
+    v3_play, v4_play = load_env_cfg(V3, play=True), load_env_cfg(V4, play=True)
+    assert isinstance(v4.commands["twist"], TerrainStraightForwardCommandCfg)
+    assert vars(v4.commands["twist"]) == vars(v3.commands["twist"])
+    assert not isinstance(v4_play.commands["twist"], TerrainReverseCommandCfg)
+    assert set(v4.rewards) == set(v3.rewards)
+    assert set(v4_play.rewards) == set(v3_play.rewards)
+    for k, term in v3.rewards.items():
+        assert v4.rewards[k].weight == term.weight
+        assert v4.rewards[k].func is term.func
+        assert v4.rewards[k].params == term.params
+    rl_v3, rl_v4 = load_rl_cfg(V3), load_rl_cfg(V4)
+    assert SYMMETRY_CFG["mirror_loss_coeff"] == 0.5
+    assert rl_v3.algorithm.symmetry_cfg["mirror_loss_coeff"] == 0.5
+    assert rl_v4.algorithm.symmetry_cfg["mirror_loss_coeff"] == 2.0
+    assert rl_v4.algorithm.symmetry_cfg["use_mirror_loss"] is True
+    assert rl_v4.algorithm.symmetry_cfg["use_data_augmentation"] is False
+    assert rl_v4.experiment_name == "microduck_terrain_walk_v4"
+    assert rl_v4.max_iterations == 2000
+    bl = load_env_cfg("Mjlab-Velocity-Sym-Rough-V4-Backlash-MicroDuck")
+    assert bl.scene.entities["robot"].spec_fn is get_backlash_spec
+    act = bl.scene.entities["robot"].articulation.actuators[0]
+    assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
