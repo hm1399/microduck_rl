@@ -1,6 +1,7 @@
 import json
 import math
 import sys
+from dataclasses import asdict
 from types import SimpleNamespace as NS
 
 import pytest
@@ -11,6 +12,7 @@ from mjlab_microduck.tasks.microduck_handoff_env_cfg import RunBiasCommand, Walk
 from mjlab_microduck.skill_contract import OBS
 
 TASK = "Mjlab-Run-Bias-Flat-MicroDuck"
+V2 = "Mjlab-Run-Bias-V2-Flat-MicroDuck"
 BASE = "Mjlab-Run-Stop-V5-Flat-MicroDuck"
 
 
@@ -39,20 +41,40 @@ def test_rollout_recorder_keeps_unfinished_episodes_without_mutating_rewards(cap
     assert out.count("positive_steps") == 1
 
 
-def test_run_bias_train_cli_accepts_the_recorder(monkeypatch):
+@pytest.mark.parametrize("task,envs,iters", [(TASK, 64, 5), (V2, 64, 5), (V2, 2048, 1500)])
+def test_run_bias_train_cli_accepts_the_recorder(monkeypatch, task, envs, iters):
     from mjlab.scripts import train
 
     parsed = []
     monkeypatch.setattr(train, "launch_training", lambda **kw: parsed.append(kw))
     monkeypatch.setattr(sys, "argv", [
-        "train", TASK, "--env.scene.num-envs", "64", "--agent.max_iterations", "5",
+        "train", task, "--env.scene.num-envs", str(envs), "--agent.max_iterations", str(iters),
         "--agent.seed", "42", "--agent.logger", "tensorboard", "--agent.resume", "True",
         "--agent.load_run", "warm_start_base", "--agent.load_checkpoint", "base_ckpt.pt",
     ])
     train.main()
     record, = parsed
-    assert record["task_id"] == TASK
+    assert record["task_id"] == task
     assert "run_bias_rewards" in record["args"].env.recorders
+    assert record["args"].agent.algorithm.symmetry_cfg["mirror_loss_coeff"] == (2. if task == V2 else .5)
+
+
+def test_v2_only_changes_training_mirror_weight_and_run_name():
+    before, after = load_rl_cfg(TASK), load_rl_cfg(V2)
+    assert before.algorithm.symmetry_cfg["mirror_loss_coeff"] == .5
+    assert after.algorithm.symmetry_cfg["use_mirror_loss"]
+    assert not after.algorithm.symmetry_cfg["use_data_augmentation"]
+    before.experiment_name = before.run_name = "microduck_run_bias_v2"
+    before.algorithm.symmetry_cfg["mirror_loss_coeff"] = 2.
+    assert asdict(before) == asdict(after)
+    assert load_rl_cfg(TASK).algorithm.symmetry_cfg["mirror_loss_coeff"] == .5
+    for play in (True, False):
+        v1, v2 = (load_env_cfg(task, play=play) for task in (TASK, V2))
+        assert v1.commands["twist"] == v2.commands["twist"]
+        assert tuple(v2.observations["actor"].terms) == OBS
+        assert v1.rewards.keys() == v2.rewards.keys()
+        for name in v1.rewards:
+            assert v1.rewards[name].weight == v2.rewards[name].weight
 
 
 def test_bias_uses_existing_observations_commands_and_delays():

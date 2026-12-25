@@ -432,3 +432,8 @@ def make_run_bias_env_cfg(play=False):
 
 RunBiasRlCfg = deepcopy(RunStopV5RlCfg)
 RunBiasRlCfg.experiment_name = RunBiasRlCfg.run_name = "microduck_run_bias"
+
+# Same single forward pass at deployment. Only PPO's training objective changes.
+RunBiasV2RlCfg = deepcopy(RunBiasRlCfg)
+RunBiasV2RlCfg.experiment_name = RunBiasV2RlCfg.run_name = "microduck_run_bias_v2"
+RunBiasV2RlCfg.algorithm.symmetry_cfg["mirror_loss_coeff"] = 2.0

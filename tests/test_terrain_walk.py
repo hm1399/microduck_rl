@@ -1,28 +1,34 @@
 import sys
+from types import SimpleNamespace
 
 import mujoco
 import numpy as np
 import pytest
+import torch
 from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
 from mjlab.terrains.terrain_generator import TerrainGenerator
 
 from mjlab_microduck.tasks import MicroduckOnPolicyRunner
 from mjlab_microduck.robot.microduck_constants import get_backlash_spec, get_standup_spec, get_walk_spec
-from mjlab_microduck.tasks.microduck_terrain_env_cfg import WalkStripCfg, make_microduck_terrain_env_cfg
+from mjlab_microduck.tasks.microduck_terrain_env_cfg import (
+    TerrainReverseCommand, TerrainReverseCommandCfg, WalkStripCfg, make_microduck_terrain_env_cfg,
+)
 from mjlab_microduck.terrain import deck
 
 TASK = "Mjlab-Velocity-Sym-Rough-MicroDuck"
+V2 = "Mjlab-Velocity-Sym-Rough-V2-MicroDuck"
 
 
+@pytest.mark.parametrize("task", [TASK, V2])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
-def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations):
+def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
     from mjlab.scripts import train
 
     parsed = []
     monkeypatch.setattr(train, "launch_training", lambda **kw: parsed.append(kw))
     monkeypatch.setattr(sys, "argv", [
-        "train", TASK, "--env.scene.num-envs", str(envs),
+        "train", task, "--env.scene.num-envs", str(envs),
         "--agent.max_iterations", str(iterations), "--agent.seed", "42",
         "--agent.logger", "tensorboard", "--agent.resume", "True",
         "--agent.load_run", "warm_start_base", "--agent.load_checkpoint", "base_ckpt.pt",
@@ -30,13 +36,62 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations):
     train.main()
     record, = parsed
     cfg = record["args"]
-    assert record["task_id"] == TASK
+    assert record["task_id"] == task
+    assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task == V2)
     assert cfg.env.scene.num_envs == envs and cfg.agent.max_iterations == iterations
     assert cfg.agent.resume and cfg.agent.load_checkpoint == "base_ckpt.pt"
     strips = cfg.env.scene.terrain.terrain_generator.sub_terrains
     assert all(isinstance(strip.proportion, float) for strip in strips.values())
     assert isinstance(strips["grade06"], WalkStripCfg) and strips["grade06"].grade == 0.06
     assert strips["boards08"].rise == 0.008
+
+
+def test_reverse_is_training_only_and_keeps_terrain_and_backlash_delays():
+    old, new = load_env_cfg(TASK), load_env_cfg(V2)
+    twist = new.commands["twist"]
+    assert isinstance(twist, TerrainReverseCommandCfg)
+    assert vars(twist) == dict(vars(old.commands["twist"]), reverse_fraction=.2)
+    assert twist.init_velocity_prob == 0.
+    assert not isinstance(load_env_cfg(V2, play=True).commands["twist"], TerrainReverseCommandCfg)
+    assert load_rl_cfg(V2).experiment_name == "microduck_terrain_walk_v2"
+    assert load_rl_cfg(V2).max_iterations == 2000
+    assert {k: v.weight for k, v in old.rewards.items()} == {k: v.weight for k, v in new.rewards.items()}
+    bl = load_env_cfg("Mjlab-Velocity-Sym-Rough-V2-Backlash-MicroDuck")
+    assert bl.scene.entities["robot"].spec_fn is get_backlash_spec
+    for cfg in (new, bl):
+        assert isinstance(cfg.commands["twist"], TerrainReverseCommandCfg)
+        act = cfg.scene.entities["robot"].articulation.actuators[0]
+        assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
+    for fraction in (0., 1., float("nan")):
+        twist.reverse_fraction = fraction
+        with pytest.raises(ValueError):
+            twist.build(None)
+
+
+def test_reverse_uses_only_general_movement_in_selected_envs(monkeypatch, capsys):
+    from mjlab_microduck.tasks.mdp import VelocityCommandCommandOnly
+
+    original = torch.tensor([[.1, .1, .1]] * 8)
+    original[5] = torch.tensor([0., 0., .8])  # rotate in place
+    cmd = object.__new__(TerrainReverseCommand)
+    cmd._env = SimpleNamespace(num_envs=8, device="cpu")
+    cmd.cfg = load_env_cfg(V2).commands["twist"]
+    cmd.vel_command_b = original.clone()
+    cmd.vel_command_w = original.clone()
+    for index, field in enumerate(("standing", "forward", "world", "heading"), 1):
+        setattr(cmd, f"is_{field}_env", torch.arange(8) == index)
+    monkeypatch.setattr(VelocityCommandCommandOnly, "_resample_command", lambda self, ids: None)
+    monkeypatch.setattr(torch, "rand", lambda n, **kw: torch.zeros(n, **kw))
+    cmd._resample_command(torch.tensor([6, 2, 1, 5, 3, 4]))
+    for buffer in (cmd.vel_command_b, cmd.vel_command_w):
+        expected = original.clone()
+        expected[6] = torch.tensor([-.2, 0., 0.])
+        torch.testing.assert_close(buffer, expected)
+    monkeypatch.setattr(torch, "rand", lambda n, **kw: torch.full((n,), .20, **kw))
+    for _ in range(2):
+        cmd._resample_command(torch.arange(8))
+        torch.testing.assert_close(cmd.vel_command_b, expected)
+    assert capsys.readouterr().out.count("eligible=3 reverse=0") == 1
 
 
 def test_transfer_keeps_the_flat_walker_and_its_final_stage():

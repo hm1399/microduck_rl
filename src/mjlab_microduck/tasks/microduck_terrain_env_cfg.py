@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import mujoco
 import numpy as np
+import torch
 from mjlab.terrains import BoxFlatTerrainCfg
 from mjlab.terrains.terrain_generator import (
     SubTerrainCfg, TerrainGeneratorCfg, TerrainGeometry, TerrainOutput,
@@ -11,6 +12,7 @@ from mjlab.terrains.terrain_generator import (
 
 from mjlab_microduck.robot.microduck_constants import MICRODUCK_STANDUP_ROBOT_CFG
 from mjlab_microduck.terrain import deck
+from . import mdp
 from .microduck_velocity_env_cfg import (
     MicroduckVelocitySymRlCfg, include_nominal_latency, make_microduck_velocity_sym_env_cfg,
 )
@@ -95,3 +97,45 @@ MicroduckTerrainRlCfg = deepcopy(MicroduckVelocitySymRlCfg)
 MicroduckTerrainRlCfg.experiment_name = "microduck_terrain_walk"
 MicroduckTerrainRlCfg.run_name = "microduck_terrain_walk"
 MicroduckTerrainRlCfg.max_iterations = 2000
+
+
+class TerrainReverseCommand(mdp.VelocityCommandCommandOnly):
+    """Rehearse straight backing up without replacing reserved command groups."""
+
+    def _resample_command(self, env_ids):
+        super()._resample_command(env_ids)
+        velocity = self.vel_command_b[env_ids]
+        reserved = (self.is_forward_env[env_ids] | self.is_standing_env[env_ids]
+                    | self.is_world_env[env_ids] | self.is_heading_env[env_ids])
+        moving = (velocity[:, :2] != 0).any(dim=1)
+        eligible = moving & ~reserved
+        draw = torch.rand(len(env_ids), device=self.device)
+        reverse = env_ids[eligible & (draw < self.cfg.reverse_fraction)]
+        self.vel_command_b[reverse] = 0.
+        self.vel_command_b[reverse, 0] = -.20
+        self.vel_command_w[reverse] = self.vel_command_b[reverse]
+        if len(env_ids) == self._env.num_envs and not getattr(self, "_reported", False):
+            print(f"[terrain-v2] first draw n={len(env_ids)} eligible={int(eligible.sum())}"
+                  f" reverse={len(reverse)}", flush=True)
+            self._reported = True
+
+
+@dataclass(kw_only=True)
+class TerrainReverseCommandCfg(mdp.VelocityCommandCommandOnlyCfg):
+    reverse_fraction: float = .20
+
+    def build(self, env):
+        if not 0. < self.reverse_fraction < 1. or self.init_velocity_prob != 0.:
+            raise ValueError("Keep ordinary draws and start from the unmodified reset velocity")
+        return TerrainReverseCommand(self, env)
+
+
+def make_microduck_terrain_v2_env_cfg(play: bool = False):
+    cfg = make_microduck_terrain_env_cfg(play=play)
+    if not play:
+        cfg.commands["twist"] = TerrainReverseCommandCfg(**vars(cfg.commands["twist"]))
+    return cfg
+
+
+MicroduckTerrainV2RlCfg = deepcopy(MicroduckTerrainRlCfg)
+MicroduckTerrainV2RlCfg.experiment_name = MicroduckTerrainV2RlCfg.run_name = "microduck_terrain_walk_v2"
