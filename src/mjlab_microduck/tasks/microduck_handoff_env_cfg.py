@@ -338,3 +338,15 @@ def make_run_stop_v4_env_cfg(play=False):
 
 RunStopV4RlCfg = deepcopy(RunStopV3RlCfg)
 RunStopV4RlCfg.experiment_name = RunStopV4RlCfg.run_name = "microduck_run_stop_v4"
+
+
+def make_run_stop_v5_env_cfg(play=False):
+    """Calibrate v4's running_flight_phase weight (12.0 -> 5.0) to stay in the 15-20% zero-limit-excess flight basin."""
+    cfg = make_run_stop_v4_env_cfg(play=play)
+    if not play:
+        cfg.rewards["running_flight_phase"].weight = 5.0
+    return cfg
+
+
+RunStopV5RlCfg = deepcopy(RunStopV4RlCfg)
+RunStopV5RlCfg.experiment_name = RunStopV5RlCfg.run_name = "microduck_run_stop_v5"
