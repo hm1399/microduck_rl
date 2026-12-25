@@ -101,3 +101,38 @@ def test_bad_pose_and_wrong_weight_rejected(tmp_path):
     path.write_bytes(b"not a verified model")
     with pytest.raises(ValueError, match="1250"):
         check_runner(path)
+
+
+def test_continuous_mode_keeps_first_forward_course_across_shift():
+    line = RunLine(include_walk=True)
+    walk = np.array([.35] + [0.] * 12, dtype=np.float32)
+    line.update("standing", IDLE, pose())
+    line.update("walking", walk, pose(.02))
+    assert line.active and line.course == pytest.approx(.01)
+    assert line.twist[0] == .35 and line.mirror_weight == .5
+    line.update("walking", walk, pose(.2, .2, .1))
+    assert line.twist[2] < 0. and line.mirror_weight == .5
+    line.update("running", RUN, pose(.2, .21, .1))
+    assert line.course == pytest.approx(.01)
+    assert line.twist[0] == pytest.approx(.36)
+    assert line.mirror_weight < .5
+    line.update("walking", walk, pose(.25, .31, .12))
+    assert line.course == pytest.approx(.01) and line.mirror_weight == .5
+    np.testing.assert_array_equal(line.origin, np.zeros(2))
+    line.update("walking", np.r_[.32, 0., .85, np.zeros(10)], pose(.35))
+    assert not line.active
+    line.update("walking", walk, pose(.65, .4, .1))
+    assert line.course == pytest.approx(.65)
+    for speed in (.34, -.35, .5):
+        line.update("walking", np.r_[speed, np.zeros(12)], pose(.4))
+        assert not line.active
+
+
+def test_line_tracking_rejects_wrong_walker(tmp_path, monkeypatch):
+    import hashlib
+    from mjlab_microduck.sim import run_line
+    actor = tmp_path / "actor.onnx"
+    actor.write_bytes(b"unit test actor")
+    monkeypatch.setattr(run_line, "RUNNER_SHA256", hashlib.sha256(actor.read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match="Velocity-Sym"):
+        check_runner(actor, walker=actor)

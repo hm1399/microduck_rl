@@ -627,3 +627,30 @@ def test_line_tracking_reset_on_override_or_recovery(ip, timed_policy):
     p.run_line.update("running", np.r_[.5, np.zeros(12)], p.data.qpos)
     p.reset_skill_state()
     assert not p.run_line.active
+
+
+def test_walk_line_uses_walking_actor_and_clears_on_release(ip, timed_policy):
+    from unittest.mock import Mock
+
+    p = timed_policy
+    p.run_line = ip.RunLine(include_walk=True)
+    p.level_run_head = False
+    p.walking_session = Mock()
+    p.walking_session.get_inputs.return_value = [Mock()]
+    p.walking_session.get_outputs.return_value = [Mock()]
+    p.walking_session.run.return_value = [np.zeros((1, 14), np.float32)]
+    p.get_observations = lambda: np.r_[np.zeros(48, np.float32), p.command]
+    p.set_vel_cmd(.35)
+    p.infer()
+    p.data.qpos[1] += .1
+    p.set_vel_cmd(.35)
+    p.infer()
+    assert p.walking_session.run.call_count == 4 and p.run_line.twist[2] < 0.
+    assert p.run_line.mirror_weight == .5
+    p.set_vel_cmd(.5, run=True)
+    assert p.run_line.active and p.current_policy == "running"
+    np.testing.assert_array_equal(p.run_line.origin, [0., 0.])
+    p.set_vel_cmd(.35)
+    p.set_vel_cmd(0.)
+    assert not p.run_line.active and p._run_stop is None
+    assert p.current_policy == "standing"

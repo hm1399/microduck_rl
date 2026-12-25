@@ -196,6 +196,16 @@ normal actor and actuator delays. The separate pose feedback has no simulated
 localization error or delay. Score this mode separately from the raw policy.
 It does not change the exported network, the default viewer or hardware.
 
+When starting at a walk, `--track-forward-line` can replace
+`--track-run-line` in either simulator command. This also requires the
+verified Velocity-Sym v1 walker. The controller starts a course on the
+first straight 0.35 m/s walk or 0.50 m/s run, keeps it when Shift changes
+the gait, and clears it on release, turning, sidestepping, reversal or
+recovery. The walker uses equal contributions from the two actor views.
+The runner still uses heading-dependent weights. Compare stops from
+matched states before the first forward command, since walking now
+changes the state at the start of the run.
+
 ### Backlash variants
 
 Every main task has a **Backlash** twin that trains on a model with ±1° of gear

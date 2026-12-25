@@ -12,16 +12,19 @@ from pathlib import Path
 import numpy as np
 
 from mjlab_microduck.bilateral import JOINT_PERM, JOINT_SIGN, OBS_PERM, OBS_SIGN
-from mjlab_microduck.skill_contract import CONTROL_DT, RUN_SPEED
+from mjlab_microduck.skill_contract import CONTROL_DT, RUN_SPEED, WALK_SPEED
 
 RUNNER_SHA256 = "0b2c579858b8d1470560503861e9030243deba49e6127bf101a0c10886fdbb7d"
+WALKER_SHA256 = "926f39a56f7da60f739b0a168bdcdbd03af7a3c41eb6d93d813d4794f05b9af9"
 _OBS_SIGN = np.asarray(OBS_SIGN, dtype=np.float32)
 _ACT_SIGN = np.asarray(JOINT_SIGN, dtype=np.float32)
 
 
-def check_runner(path):
+def check_runner(path, *, walker=None):
     if not path or hashlib.sha256(Path(path).read_bytes()).hexdigest() != RUNNER_SHA256:
-        raise ValueError("--track-run-line requires the verified Run-Stop v5 model_1250.onnx")
+        raise ValueError("Line tracking requires the verified Run-Stop v5 model_1250.onnx")
+    if walker is not None and hashlib.sha256(Path(walker).read_bytes()).hexdigest() != WALKER_SHA256:
+        raise ValueError("--track-forward-line requires the verified Velocity-Sym v1 walker")
 
 
 def _wrap(angle):
@@ -36,7 +39,8 @@ def _heading(pose):
 class RunLine:
     """One course per continuous straight request. Advance only at policy ticks."""
 
-    def __init__(self):
+    def __init__(self, *, include_walk=False):
+        self.include_walk = include_walk
         self.reset()
 
     def reset(self):
@@ -52,9 +56,11 @@ class RunLine:
     def active(self):
         return self.origin is not None
 
-    @staticmethod
-    def eligible(mode, command):
-        return mode == "running" and command[0] == RUN_SPEED and not np.any(command[1:])
+    def eligible(self, mode, command):
+        run = mode == "running" and command[0] == RUN_SPEED
+        walk = (self.include_walk and mode == "walking"
+                and math.isclose(command[0], WALK_SPEED, abs_tol=1e-7))
+        return (run or walk) and not np.any(command[1:])
 
     def update(self, mode, command, pose):
         """Use the simulated trunk pose before this tick. Never modify the request."""
@@ -89,9 +95,10 @@ class RunLine:
         self.angle = _wrap(self.angle + _wrap(yaw - self.course - self.angle) * CONTROL_DT / (.08 + CONTROL_DT))
         aim = self.angle + np.clip(across, -.45, .45)  # 1 rad/m of lateral error
         turn = float(np.clip(-4. * aim, -1., 1.))
-        self.speed = min(RUN_SPEED, self.speed + .5 * CONTROL_DT)
+        self.speed = WALK_SPEED if mode == "walking" else min(RUN_SPEED, self.speed + .5 * CONTROL_DT)
         self.twist = (self.speed, .10 * turn, .65 * turn)
-        self.mirror_weight = float(np.clip(.5 + .9 * turn, 0., 1.))
+        # The walker responds to twist on its own. Keep its blend symmetric.
+        self.mirror_weight = .5 if mode == "walking" else float(np.clip(.5 + .9 * turn, 0., 1.))
 
     def predict(self, session, obs_batch):
         """Run the same frozen actor on both views of one delayed observation."""

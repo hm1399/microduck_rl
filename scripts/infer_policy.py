@@ -287,16 +287,16 @@ class PolicyInference:
                  kick_duration=3.0, roulade_duration=2.0,
                  auto_recover=False, running_onnx_path=None,
                  level_run_head=False, skill_profile=None, latency_seed=42, timed_run_stop=False,
-                 track_run_line=False):
+                 track_run_line=False, track_forward_line=False):
         if timed_run_stop and (skill_profile not in ("nominal", "latency") or level_run_head
                                or not running_onnx_path or not auto_recover):
             raise ValueError("Timed stopping needs an unassisted skill profile, running and auto-recovery")
         self.timed_run_stop = timed_run_stop
-        if track_run_line:
+        if track_run_line or track_forward_line:
             if not timed_run_stop:
-                raise ValueError("--track-run-line requires --timed-run-stop")
-            check_runner(running_onnx_path)
-            self.run_line = RunLine()
+                raise ValueError("Line tracking requires --timed-run-stop")
+            check_runner(running_onnx_path, walker=walking_onnx_path if track_forward_line else None)
+            self.run_line = RunLine(include_walk=track_forward_line)
         self._run_stop = None
         self.bam_ctrl = bam_ctrl  # bam.mujoco.MujocoController (None = legacy position actuators)
         self.model = model
@@ -440,7 +440,7 @@ class PolicyInference:
             raise ValueError("At least one of --walking, --standing or --sitstand must be provided")
 
         # Start the line-following viewer at rest, just like its replay and reset.
-        if self.walking_session and not track_run_line:
+        if self.walking_session and self.run_line is None:
             self.current_policy = "walking"
             self.ort_session = self.walking_session
         elif self.standing_session:
@@ -588,8 +588,9 @@ class PolicyInference:
             print(f"[skills] {skill_profile} | head compensation={level_run_head}")
             if timed_run_stop:
                 print("[skills] timed run stop enabled for straight 0.50 m/s runs")
-            if track_run_line:
-                print("[skills] simulation line tracking enabled (MuJoCo pose + mirrored inference)")
+            if self.run_line is not None:
+                print("[skills] simulation line tracking enabled (MuJoCo pose + mirrored inference)"
+                      f" | include walk={self.run_line.include_walk}")
 
     def reset_skill_state(self):
         if self.run_line is not None:
@@ -1175,8 +1176,9 @@ class PolicyInference:
             mode = "recovering" if self.recovering_from_fall else self.current_policy
             line.update(mode, self.command, self.data.qpos[q:q+7])
             if line.active:
-                if self.ort_session is not self.running_session:
-                    raise RuntimeError("Line tracker requires the active running session")
+                expected = self.walking_session if mode == "walking" else self.running_session
+                if self.ort_session is not expected:
+                    raise RuntimeError("Line tracker has the wrong active session")
                 # Keep the router's original command intact for releases and turns.
                 obs[-13:-10] = line.twist
         if self.latency is not None:
@@ -1564,8 +1566,11 @@ def main():
                         help="Validate the MicroDuck skill contract and gate unsafe transitions")
     parser.add_argument("--timed-run-stop", action="store_true",
                         help="Test delayed standing takeover on release from a straight 0.50 m/s run")
-    parser.add_argument("--track-run-line", action="store_true",
-                        help="Sim only: track a straight 0.50 m/s run using MuJoCo pose (v5 1250, timed stop)")
+    line_modes = parser.add_mutually_exclusive_group()
+    line_modes.add_argument("--track-run-line", action="store_true",
+                            help="Sim only: track a 0.50 m/s run using MuJoCo pose (v5 1250, timed stop)")
+    line_modes.add_argument("--track-forward-line", action="store_true",
+                            help="Sim only: hold one course across straight 0.35 walks and 0.50 runs")
     parser.add_argument("--level-run-head", action="store_true",
                         help="Sim-only forward head compensation for Run-Sym v1 at 0.4-0.5 m/s")
     parser.add_argument("--run-speed", type=float, default=0.50, help="Maximum forward command for --running")
@@ -1657,8 +1662,8 @@ def main():
 
     if args.running and not (0 < args.run_speed <= 1.05):
         parser.error("--run-speed must be in (0, 1.05]")
-    if args.track_run_line and args.run_speed != RUN_SPEED:
-        parser.error("--track-run-line requires --run-speed 0.50")
+    if (args.track_run_line or args.track_forward_line) and args.run_speed != RUN_SPEED:
+        parser.error("Line tracking requires --run-speed 0.50")
     if not args.walking and not args.standing and not args.sitstand:
         parser.error("At least one of --walking, --standing or --sitstand must be provided")
     if args.sitstand and not args.new_cmd_obs:
@@ -1756,6 +1761,7 @@ def main():
         level_run_head=args.level_run_head,
         timed_run_stop=args.timed_run_stop,
         track_run_line=args.track_run_line,
+        track_forward_line=args.track_forward_line,
         skill_profile=args.skill_profile,
         action_scale=args.action_scale,
         delay_min_lag=delay_min_lag,
