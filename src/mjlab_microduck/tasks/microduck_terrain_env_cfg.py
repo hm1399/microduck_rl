@@ -9,6 +9,7 @@ from mjlab.terrains.terrain_generator import (
     SubTerrainCfg, TerrainGeneratorCfg, TerrainGeometry, TerrainOutput,
 )
 
+from mjlab_microduck.robot.microduck_constants import MICRODUCK_STANDUP_ROBOT_CFG
 from mjlab_microduck.terrain import deck
 from .microduck_velocity_env_cfg import (
     MicroduckVelocitySymRlCfg, include_nominal_latency, make_microduck_velocity_sym_env_cfg,
@@ -63,6 +64,9 @@ class WalkStripCfg(SubTerrainCfg):
 def make_microduck_terrain_env_cfg(play: bool = False):
     cfg = make_microduck_velocity_sym_env_cfg(play=play)
     _collapse_curricula_to_final(cfg)
+    # Exposed ledges can touch the legs before the sole. Use the same curated
+    # shell and limb collisions as the independent ground-contact replay.
+    cfg.scene.entities["robot"] = deepcopy(MICRODUCK_STANDUP_ROBOT_CFG)
     if not play:
         include_nominal_latency(cfg)
     # mjlab uses one column per type in curriculum mode. There is just one

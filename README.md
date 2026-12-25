@@ -85,7 +85,7 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | Task id | Terrain | Description |
 |---|---|---|
 | `Mjlab-Velocity-{Flat,Rough}-MicroDuck` | flat/rough | **The main task**: walking with velocity commands + head-pose commands |
-| `Mjlab-Velocity-Sym-Rough-MicroDuck` | flat, ramps, low boards | Transfer Velocity-Sym v1 checkpoint 3999 at its final curriculum settings. Fixed strips include 3% and 6% grades and 4 mm and 8 mm surface changes. Keeps the 61-D actor blind to the terrain. Use the [Colab training and evaluation plan](https://github.com/hm1399/mujoco/blob/main/docs/terrain_walk.md). |
+| `Mjlab-Velocity-Sym-Rough-MicroDuck` | groundcontact, ramps, low boards | Transfer Velocity-Sym v1 checkpoint 3999 at its final curriculum settings. Includes flat ground, 3% and 6% grades and 4 mm and 8 mm surface changes. Uses the v2 lag range and the replay collision model, including in the backlash variant. The 61-D actor has no terrain input. [Colab training and evaluation plan](https://github.com/hm1399/mujoco/blob/main/docs/terrain_walk.md). |
 | `Mjlab-VelStand-{Flat,Rough}-MicroDuck` | flat/rough | Walking + fall recovery in one policy |
 | `Mjlab-StandUp-{Flat,Rough}-MicroDuck` | flat/rough | Stand up from face-down/face-up/sitting, then hold the stand + body-pose control |
 | `v6.11-FaceUpStand` | flat | Rear-tilt recovery from the original v6 checkpoint. Recovery time scores zero at 3 s, with quadratic early credit and increasing late cost. The longest uninterrupted stand earns up to 8 points over 5 s. |

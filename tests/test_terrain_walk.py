@@ -5,6 +5,7 @@ from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
 from mjlab.terrains.terrain_generator import TerrainGenerator
 
 from mjlab_microduck.tasks import MicroduckOnPolicyRunner
+from mjlab_microduck.robot.microduck_constants import get_backlash_spec, get_standup_spec, get_walk_spec
 from mjlab_microduck.tasks.microduck_terrain_env_cfg import make_microduck_terrain_env_cfg
 from mjlab_microduck.terrain import deck
 
@@ -36,6 +37,10 @@ def test_transfer_keeps_the_flat_walker_and_its_final_stage():
     assert source.scene.entities["robot"].articulation.actuators[0].delay_min_lag == 3
     assert source.observations["actor"].terms["joint_vel"].delay_min_lag == 1
     bl = load_env_cfg("Mjlab-Velocity-Sym-Rough-Backlash-MicroDuck")
+    assert bl.scene.entities["robot"].spec_fn is get_backlash_spec
+    assert source.scene.entities["robot"].spec_fn is get_walk_spec
+    assert cfg.scene.entities["robot"].spec_fn is get_standup_spec
+    assert load_env_cfg(TASK, play=True).scene.entities["robot"].spec_fn is get_standup_spec
     bl_act = bl.scene.entities["robot"].articulation.actuators[0]
     assert (bl_act.delay_min_lag, bl_act.delay_max_lag, bl_act.delay_update_period) == (0, 6, 200)
     assert bl.observations["actor"].terms["joint_vel"].func.__name__ == "joint_vel_rel_backlash"
@@ -95,3 +100,25 @@ def test_compiled_terrain_contact_heights():
 def test_deck_rejects_degenerate_segments():
     with pytest.raises(ValueError):
         deck(0, 0, 0, 1, 1)
+
+
+def test_ground_contact_shells_arrest_inverted_drop():
+    """A feet-only scene can let the upside-down trunk pass below zero."""
+    spec = load_env_cfg(TASK).scene.entities["robot"].spec_fn()
+    spec.worldbody.add_geom(name="test_floor", type=mujoco.mjtGeom.mjGEOM_PLANE,
+                           size=(0., 0., .05))
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    floor = model.geom("test_floor").id
+    data.qpos[:7] = [0., 0., .25, 0., 1., 0., 0.]
+    min_z = .25
+    other_contacts = set()
+    for _ in range(1000):
+        mujoco.mj_step(model, data)
+        min_z = min(min_z, data.qpos[2])
+        for c in data.contact:
+            a, b = map(int, c.geom)
+            if floor in (a,b):
+                other_contacts.add(model.body(model.geom_bodyid[b if a == floor else a]).name)
+    assert other_contacts.intersection({"neck", "neck_pitch", "yaw_roll_motion", "jaw_soft"})
+    assert min_z > 0 and np.isfinite(data.qpos).all()
