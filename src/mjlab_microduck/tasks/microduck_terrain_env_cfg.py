@@ -265,3 +265,19 @@ def make_microduck_terrain_v7_env_cfg(play: bool = False):
 
 MicroduckTerrainV7RlCfg = deepcopy(MicroduckTerrainV5RlCfg)
 MicroduckTerrainV7RlCfg.experiment_name = MicroduckTerrainV7RlCfg.run_name = "microduck_terrain_walk_v7"
+
+
+def make_microduck_terrain_v8_env_cfg(play: bool = False):
+    """Keep v7 commands and score lateral progress in the original heading frame."""
+    cfg = make_microduck_terrain_v7_env_cfg(play=play)
+    if not play:
+        cfg.rewards["lateral_walk_progress"] = RewardTermCfg(
+            func=mdp.lateral_walk_progress,
+            weight=1.5,
+            params={"width_deg": 12.0},
+        )
+    return cfg
+
+
+MicroduckTerrainV8RlCfg = deepcopy(MicroduckTerrainV7RlCfg)
+MicroduckTerrainV8RlCfg.experiment_name = MicroduckTerrainV8RlCfg.run_name = "microduck_terrain_walk_v8"

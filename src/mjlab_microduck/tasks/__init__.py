@@ -70,6 +70,7 @@ from .microduck_terrain_env_cfg import (
     MicroduckTerrainV5RlCfg,
     MicroduckTerrainV6RlCfg,
     MicroduckTerrainV7RlCfg,
+    MicroduckTerrainV8RlCfg,
     make_microduck_terrain_env_cfg,
     make_microduck_terrain_v2_env_cfg,
     make_microduck_terrain_v3_env_cfg,
@@ -77,6 +78,7 @@ from .microduck_terrain_env_cfg import (
     make_microduck_terrain_v5_env_cfg,
     make_microduck_terrain_v6_env_cfg,
     make_microduck_terrain_v7_env_cfg,
+    make_microduck_terrain_v8_env_cfg,
 )
 from .microduck_handoff_env_cfg import (
     HandoffRlCfg,
@@ -279,6 +281,14 @@ register_mjlab_task(
     env_cfg=make_microduck_terrain_v7_env_cfg(),
     play_env_cfg=make_microduck_terrain_v7_env_cfg(play=True),
     rl_cfg=MicroduckTerrainV7RlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-Velocity-Sym-Rough-V8-MicroDuck",
+    env_cfg=make_microduck_terrain_v8_env_cfg(),
+    play_env_cfg=make_microduck_terrain_v8_env_cfg(play=True),
+    rl_cfg=MicroduckTerrainV8RlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
@@ -810,6 +820,7 @@ _BACKLASH_TASKS = (
     ("Mjlab-Velocity-Sym-Rough-V5-Backlash-MicroDuck", make_microduck_terrain_v5_env_cfg, {}, MicroduckTerrainV5RlCfg, _BL_GROUNDCONTACT),
     ("Mjlab-Velocity-Sym-Rough-V6-Backlash-MicroDuck", make_microduck_terrain_v6_env_cfg, {}, MicroduckTerrainV6RlCfg, _BL_GROUNDCONTACT),
     ("Mjlab-Velocity-Sym-Rough-V7-Backlash-MicroDuck", make_microduck_terrain_v7_env_cfg, {}, MicroduckTerrainV7RlCfg, _BL_GROUNDCONTACT),
+    ("Mjlab-Velocity-Sym-Rough-V8-Backlash-MicroDuck", make_microduck_terrain_v8_env_cfg, {}, MicroduckTerrainV8RlCfg, _BL_GROUNDCONTACT),
     ("Mjlab-VelStand-Flat-Backlash-MicroDuck", make_microduck_velstand_env_cfg, {}, MicroduckVelStandRlCfg, _BL_ALLCOLLISIONS),
     ("Mjlab-VelStand-Rough-Backlash-MicroDuck", make_microduck_velstand_env_cfg, {"rough": True}, MicroduckVelStandRlCfg, _BL_ALLCOLLISIONS),
     ("Mjlab-StandUp-Flat-Backlash-MicroDuck", make_microduck_standup_env_cfg, {}, MicroduckStandUpRlCfg, _BL_GROUNDCONTACT),
@@ -832,7 +843,7 @@ for _task_id, _make_cfg, _kw, _rl_cfg, _robot_cfg in _BACKLASH_TASKS:
         make_microduck_terrain_env_cfg, make_microduck_terrain_v2_env_cfg,
         make_microduck_terrain_v3_env_cfg, make_microduck_terrain_v4_env_cfg,
         make_microduck_terrain_v5_env_cfg, make_microduck_terrain_v6_env_cfg,
-        make_microduck_terrain_v7_env_cfg,
+        make_microduck_terrain_v7_env_cfg, make_microduck_terrain_v8_env_cfg,
     ):
         # The model swap above also swaps in a fresh actuator. Keep the
         # same lag envelope for an apples-to-apples backlash comparison.

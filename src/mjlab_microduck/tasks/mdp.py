@@ -6883,6 +6883,34 @@ def straight_walk_progress(env: ManagerBasedRlEnv, width_deg: float = 12.) -> to
     return torch.where(good, (aligned * forward * tracking).nan_to_num(), 0.)
 
 
+def lateral_walk_progress(env: ManagerBasedRlEnv, width_deg: float = 12.) -> torch.Tensor:
+    """Reward supported pure strafing along the lateral axis at command onset."""
+    if not 0. < width_deg <= 90.:
+        raise ValueError("Invalid lateral-walk heading width")
+    data = env.scene[_DEFAULT_ASSET_CFG.name].data
+    term = env.command_manager.get_term("twist")
+    x, y, yaw = term.command.unbind(-1)
+    pure = ((x == 0.) & (y.abs() == .20) & (yaw == 0.)
+            & ~term.is_standing_env & ~term.is_forward_env
+            & ~term.is_heading_env & ~term.is_world_env)
+    # A rotating body frame can report progress through a full circle.
+    # The command's original heading stays private to the training reward.
+    start = term.start_heading
+    c, s = start.cos(), start.sin()
+    vx, vy = data.root_link_lin_vel_w[:, :2].unbind(-1)
+    progress = (vy * c - vx * s) * y.sign()
+    drift = vx * c + vy * s
+    delta = data.heading_w - start
+    alignment = (delta.cos() - 1.) / (1. - math.cos(math.radians(width_deg)))
+    speed = ((progress - .04) / .16).clamp(0., 1.)
+    tracking = ((progress - .20).square() + drift.square()) / .18**2
+    height = data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+    upright = (height > .09) & (-data.projected_gravity_b[:, 2] > math.cos(math.radians(25)))
+    supported = feet_grounded_reward(env, "feet_ground_contact") > 0
+    value = speed * torch.exp(alignment - tracking)
+    return torch.where(pure & supported & upright & torch.isfinite(value), value, 0.)
+
+
 def straight_run_precision(env: ManagerBasedRlEnv, width_deg: float = 4.) -> torch.Tensor:
     """Reward sustained alignment only while making upright, forward progress."""
     if not 0. < width_deg <= 90.:

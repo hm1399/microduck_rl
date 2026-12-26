@@ -25,9 +25,10 @@ V4 = "Mjlab-Velocity-Sym-Rough-V4-MicroDuck"
 V5 = "Mjlab-Velocity-Sym-Rough-V5-MicroDuck"
 V6 = "Mjlab-Velocity-Sym-Rough-V6-MicroDuck"
 V7 = "Mjlab-Velocity-Sym-Rough-V7-MicroDuck"
+V8 = "Mjlab-Velocity-Sym-Rough-V8-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -46,7 +47,7 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     cfg = record["args"]
     assert record["task_id"] == task
     assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
-    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task == V7)
+    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task in (V7, V8))
     assert cfg.env.scene.num_envs == envs and cfg.agent.max_iterations == iterations
     assert cfg.agent.resume and cfg.agent.load_checkpoint == "base_ckpt.pt"
     strips = cfg.env.scene.terrain.terrain_generator.sub_terrains
@@ -508,3 +509,71 @@ def test_v7_disjoint_intervals_and_partial_resets(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert out.count("eligible=7 reverse=1") == 1
     assert out.count("[terrain-v7] first draw n=13 left=3 right=2") == 1
+
+
+def test_v8_adds_only_supported_lateral_progress_in_training():
+    rl = load_rl_cfg(V8)
+    assert rl.run_name == rl.experiment_name == "microduck_terrain_walk_v8"
+    assert rl.max_iterations == 2000 and rl.algorithm.symmetry_cfg == load_rl_cfg(V7).algorithm.symmetry_cfg
+    twin = V8.replace("-MicroDuck", "-Backlash-MicroDuck")
+    assert load_env_cfg(twin).scene.entities["robot"].spec_fn is get_backlash_spec
+    for task in (V8, twin):
+        previous = load_env_cfg(task.replace("-V8-", "-V7-"))
+        cfg = load_env_cfg(task)
+        assert cfg.commands["twist"] == previous.commands["twist"]
+        assert cfg.scene.terrain.terrain_generator == previous.scene.terrain.terrain_generator
+        assert cfg.rewards.keys() == previous.rewards.keys() | {"lateral_walk_progress"}
+        for key, old in previous.rewards.items():
+            new = cfg.rewards[key]
+            assert (new.func, new.params, new.weight) == (old.func, old.params, old.weight)
+        lateral = cfg.rewards["lateral_walk_progress"]
+        assert lateral.func is terrain_mdp.lateral_walk_progress
+        assert lateral.params == {"width_deg": 12.0} and lateral.weight == 1.5
+        assert "lateral_walk_progress" not in load_env_cfg(task, play=True).rewards
+        act = cfg.scene.entities["robot"].articulation.actuators[0]
+        assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
+
+
+def test_lateral_progress_rejects_turning_drift_and_unsupported_motion():
+    n = 22
+    command = torch.tensor([[0., .2, 0.]]).repeat(n, 1)
+    command[[1, 3], 1] = -.2
+    command[6:11] = torch.tensor([[0., 0., 0.], [.3, 0., 0.], [-.2, 0., 0.],
+                                  [.2, .2, 0.], [0., .2, .1]])
+    start = torch.zeros(n)
+    start[4] = torch.pi / 2
+    heading = start.clone()
+    heading[2:4] = torch.deg2rad(torch.tensor([12., -12.]))
+    heading[5] = torch.pi
+    vel = torch.tensor([[0., .2, 0.]]).repeat(n, 1)
+    vel[[1, 3, 5], 1] = -.2
+    vel[4] = torch.tensor([-.2, 0., 0.])
+    vel[11:14, 1] = torch.tensor([0., -.2, float("nan")])
+    vel[20, 0] = .2
+    vel[21, 1] = .6
+    found = torch.tensor([[1, 0]]).repeat(n, 1)
+    found[14] = 0
+    pos = torch.tensor([[0., 0., .115]]).repeat(n, 1)
+    pos[15, 2] = .05
+    gravity = torch.tensor([[0., 0., -1.]]).repeat(n, 1)
+    gravity[16, 2] = -.5
+    term = SimpleNamespace(command=command, start_heading=start, is_standing_env=torch.arange(n) == 17,
+                           is_forward_env=torch.zeros(n, dtype=torch.bool), is_world_env=torch.arange(n) == 18,
+                           is_heading_env=torch.arange(n) == 19)
+    data = SimpleNamespace(heading_w=heading, root_link_lin_vel_w=vel,
+                           root_link_pos_w=pos, projected_gravity_b=gravity)
+
+    class Scene(dict):
+        terrain = SimpleNamespace(env_origins=torch.zeros(n, 3))
+        sensors = {"feet_ground_contact": SimpleNamespace(data=SimpleNamespace(found=found))}
+
+    env = SimpleNamespace(scene=Scene(robot=SimpleNamespace(data=data)),
+                          command_manager=SimpleNamespace(get_term=lambda _: term))
+    score = terrain_mdp.lateral_walk_progress(env)
+    assert score.shape == (n,) and torch.isfinite(score).all()
+    assert torch.allclose(score[[0, 1, 4]], torch.ones(3))
+    assert 0 < score[2] < 1 and score[2] == score[3]
+    assert (score[5:20] == 0).all()
+    assert (score[20:] < 1.).all()
+    with pytest.raises(ValueError):
+        terrain_mdp.lateral_walk_progress(env, width_deg=0.)
