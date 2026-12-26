@@ -6815,6 +6815,31 @@ def level_head_running_reward(
     return torch.where(neutral & upright & (target >= 0.40), score.nan_to_num(), 0.)
 
 
+def level_head_walking_reward(
+    env: ManagerBasedRlEnv,
+    broad_deg: float = 30.,
+    fine_deg: float = 8.,
+    fine_weight: float = 0.5,
+    vel_std: float = 0.15,
+) -> torch.Tensor:
+    """Reward world-frame level head on neutral head commands while tracking commanded velocity."""
+    if not 0. < fine_deg < broad_deg <= 90. or not 0. <= fine_weight <= 1. or vel_std <= 0.:
+        raise ValueError("Invalid level-head walking parameters")
+    data = env.scene[_DEFAULT_ASSET_CFG.name].data
+    command = env.command_manager.get_command("twist")
+    neutral = (env.command_manager.get_command("head_pose") == 0).all(dim=1)
+    # Downhill 6% ramps drop 36 mm below env_origins[:, 2], so keep height gate at 40 mm.
+    height = data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+    upright = (height > 0.04) & (-data.projected_gravity_b[:, 2] > math.cos(math.radians(30)))
+    vel_err_sq = (data.root_link_lin_vel_b[:, :2] - command[:, :2]).square().sum(dim=-1)
+    tracking = torch.exp(-vel_err_sq / (vel_std * vel_std))
+    error = 1. - _head_up_cosine(env)
+    broad = torch.exp(-error / (1. - math.cos(math.radians(broad_deg))))
+    fine = torch.exp(-error / (1. - math.cos(math.radians(fine_deg))))
+    score = tracking * ((1. - fine_weight) * broad + fine_weight * fine)
+    return torch.where(neutral & upright, score.nan_to_num(), 0.)
+
+
 def straight_run_progress(env: ManagerBasedRlEnv, width_deg: float = 18.) -> torch.Tensor:
     """Credit movement along the original heading only for straight running."""
     data = env.scene[_DEFAULT_ASSET_CFG.name].data

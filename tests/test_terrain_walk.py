@@ -21,9 +21,10 @@ TASK = "Mjlab-Velocity-Sym-Rough-MicroDuck"
 V2 = "Mjlab-Velocity-Sym-Rough-V2-MicroDuck"
 V3 = "Mjlab-Velocity-Sym-Rough-V3-MicroDuck"
 V4 = "Mjlab-Velocity-Sym-Rough-V4-MicroDuck"
+V5 = "Mjlab-Velocity-Sym-Rough-V5-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -41,7 +42,7 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     record, = parsed
     cfg = record["args"]
     assert record["task_id"] == task
-    assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task in (V2, V3, V4))
+    assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task in (V2, V3, V4, V5))
     assert cfg.env.scene.num_envs == envs and cfg.agent.max_iterations == iterations
     assert cfg.agent.resume and cfg.agent.load_checkpoint == "base_ckpt.pt"
     strips = cfg.env.scene.terrain.terrain_generator.sub_terrains
@@ -299,3 +300,99 @@ def test_v4_single_factor_mirror_loss_and_contract():
     assert bl.scene.entities["robot"].spec_fn is get_backlash_spec
     act = bl.scene.entities["robot"].articulation.actuators[0]
     assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
+
+
+def test_v5_single_factor_level_head_walking_and_contract():
+    v4, v5 = load_env_cfg(V4), load_env_cfg(V5)
+    v4_play, v5_play = load_env_cfg(V4, play=True), load_env_cfg(V5, play=True)
+    assert isinstance(v5.commands["twist"], TerrainStraightForwardCommandCfg)
+    assert vars(v5.commands["twist"]) == vars(v4.commands["twist"])
+    assert not isinstance(v5_play.commands["twist"], TerrainReverseCommandCfg)
+    assert set(v5.rewards) == set(v4.rewards) | {"level_head_walking"}
+    assert "level_head_walking" not in v5_play.rewards
+    for k, term in v4.rewards.items():
+        assert v5.rewards[k].weight == term.weight
+        assert v5.rewards[k].func is term.func
+        assert v5.rewards[k].params == term.params
+    lh = v5.rewards["level_head_walking"]
+    assert lh.func is terrain_mdp.level_head_walking_reward and lh.weight == 2.0
+    rl_v5 = load_rl_cfg(V5)
+    assert rl_v5.algorithm.symmetry_cfg["mirror_loss_coeff"] == 2.0
+    assert rl_v5.experiment_name == "microduck_terrain_walk_v5"
+    assert rl_v5.max_iterations == 2000
+    bl = load_env_cfg("Mjlab-Velocity-Sym-Rough-V5-Backlash-MicroDuck")
+    assert bl.scene.entities["robot"].spec_fn is get_backlash_spec
+    act = bl.scene.entities["robot"].articulation.actuators[0]
+    assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
+
+
+def test_level_head_walking_reward_gating():
+    import math
+    # jaw_soft HOME +X axis is world +Z, so q = (cos(a/2), 0, -sin(a/2), 0) has up_cos = sin(a) -> HOME is a=90 deg -> q=(sqrt(0.5), 0, -sqrt(0.5), 0)
+    def head_quat(tilt_deg):
+        a = math.radians(90.0 - tilt_deg)
+        return [math.cos(a / 2), 0.0, -math.sin(a / 2), 0.0]
+
+    n = 7
+    quats = torch.tensor([
+        head_quat(0.0),   # 0: level walking +0.30 -> 1.0
+        head_quat(12.0),  # 1: 12 deg tilted walking -> strictly < row 0
+        head_quat(0.0),   # 2: level standing (cmd=0, v=0) -> 1.0
+        head_quat(0.0),   # 3: level downhill (-36mm ground, root_z=0.079) -> 1.0
+        head_quat(0.0),   # 4: parked during +0.30 walk -> tiny (~0.018)
+        head_quat(0.0),   # 5: non-zero head_pose cmd -> 0.0
+        head_quat(0.0),   # 6: fallen trunk (45 deg) -> 0.0
+    ]).unsqueeze(1)
+    twist = torch.tensor([
+        [0.30, 0.0, 0.0],
+        [0.30, 0.0, 0.0],
+        [0.00, 0.0, 0.0],
+        [0.30, 0.0, 0.0],
+        [0.30, 0.0, 0.0],
+        [0.30, 0.0, 0.0],
+        [0.30, 0.0, 0.0],
+    ])
+    vel_b = torch.tensor([
+        [0.30, 0.0, 0.0],
+        [0.30, 0.0, 0.0],
+        [0.00, 0.0, 0.0],
+        [0.30, 0.0, 0.0],
+        [0.00, 0.0, 0.0],
+        [0.30, 0.0, 0.0],
+        [0.30, 0.0, 0.0],
+    ])
+    head_cmd = torch.zeros(n, 4)
+    head_cmd[5, 1] = 0.2
+    pos_w = torch.tensor([[0.0, 0.0, 0.115]]).repeat(n, 1)
+    pos_w[3, 2] = 0.079
+    grav = torch.tensor([[0.0, 0.0, -1.0]]).repeat(n, 1)
+    grav[6] = torch.tensor([0.7071, 0.0, -0.7071])
+
+    class _Asset:
+        def __init__(self):
+            self.data = SimpleNamespace(
+                body_link_quat_w=quats,
+                root_link_lin_vel_b=vel_b,
+                root_link_pos_w=pos_w,
+                projected_gravity_b=grav,
+            )
+        def find_bodies(self, name):
+            assert name == "jaw_soft"
+            return [0], [name]
+
+    class _Scene(dict):
+        terrain = SimpleNamespace(env_origins=torch.zeros(n, 3))
+
+    cmds = {"twist": twist, "head_pose": head_cmd}
+    env = SimpleNamespace(
+        scene=_Scene(robot=_Asset()),
+        command_manager=SimpleNamespace(get_command=lambda k: cmds[k]),
+    )
+    sc = terrain_mdp.level_head_walking_reward(env)
+    assert sc[0].item() == pytest.approx(1.0, abs=1e-5)
+    assert 0.2 < sc[1].item() < 0.6
+    assert sc[2].item() == pytest.approx(1.0, abs=1e-5)
+    assert sc[3].item() == pytest.approx(1.0, abs=1e-5)
+    assert sc[4].item() < 0.05
+    assert sc[5].item() == 0.0
+    assert sc[6].item() == 0.0

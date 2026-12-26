@@ -190,3 +190,19 @@ MicroduckTerrainV4RlCfg.algorithm.symmetry_cfg = {
     **MicroduckTerrainV4RlCfg.algorithm.symmetry_cfg,
     "mirror_loss_coeff": 2.0,
 }
+
+
+def make_microduck_terrain_v5_env_cfg(play: bool = False):
+    """Keep v4 verbatim (reverse rehearsal, 5 terrains, delay envelope, straight_walk_progress, 4x mirror loss); add neutral-command world-frame level_head_walking."""
+    cfg = make_microduck_terrain_v4_env_cfg(play=play)
+    if not play:
+        cfg.rewards["level_head_walking"] = RewardTermCfg(
+            func=mdp.level_head_walking_reward,
+            weight=2.0,
+            params={"broad_deg": 30.0, "fine_deg": 8.0, "fine_weight": 0.5, "vel_std": 0.15},
+        )
+    return cfg
+
+
+MicroduckTerrainV5RlCfg = deepcopy(MicroduckTerrainV4RlCfg)
+MicroduckTerrainV5RlCfg.experiment_name = MicroduckTerrainV5RlCfg.run_name = "microduck_terrain_walk_v5"
