@@ -12,6 +12,7 @@ from mjlab_microduck.tasks import MicroduckOnPolicyRunner
 from mjlab_microduck.robot.microduck_constants import get_backlash_spec, get_standup_spec, get_walk_spec
 from mjlab_microduck.tasks import mdp as terrain_mdp
 from mjlab_microduck.tasks.microduck_terrain_env_cfg import (
+    TerrainLateralCommand, TerrainLateralCommandCfg,
     TerrainReverseCommand, TerrainReverseCommandCfg, TerrainStraightForwardCommandCfg,
     WalkStripCfg, make_microduck_terrain_env_cfg,
 )
@@ -23,9 +24,10 @@ V3 = "Mjlab-Velocity-Sym-Rough-V3-MicroDuck"
 V4 = "Mjlab-Velocity-Sym-Rough-V4-MicroDuck"
 V5 = "Mjlab-Velocity-Sym-Rough-V5-MicroDuck"
 V6 = "Mjlab-Velocity-Sym-Rough-V6-MicroDuck"
+V7 = "Mjlab-Velocity-Sym-Rough-V7-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -43,7 +45,8 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     record, = parsed
     cfg = record["args"]
     assert record["task_id"] == task
-    assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task in (V2, V3, V4, V5, V6))
+    assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
+    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task == V7)
     assert cfg.env.scene.num_envs == envs and cfg.agent.max_iterations == iterations
     assert cfg.agent.resume and cfg.agent.load_checkpoint == "base_ckpt.pt"
     strips = cfg.env.scene.terrain.terrain_generator.sub_terrains
@@ -422,3 +425,86 @@ def test_v6_single_factor_straight_walk_progress_weight_and_contract():
     assert bl.scene.entities["robot"].spec_fn is get_backlash_spec
     act = bl.scene.entities["robot"].articulation.actuators[0]
     assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
+
+
+def test_v7_only_changes_v5_training_twist():
+    v5, v7 = load_env_cfg(V5), load_env_cfg(V7)
+    twist = v7.commands["twist"]
+    assert isinstance(twist, TerrainLateralCommandCfg)
+    assert vars(twist) == dict(vars(v5.commands["twist"]), fraction_per_side=.08)
+    assert twist.reverse_fraction == .2
+    assert v7.scene.terrain.terrain_generator == v5.scene.terrain.terrain_generator
+    assert v7.rewards.keys() == v5.rewards.keys()
+    assert v7.rewards["straight_walk_progress"].weight == 1.5
+    for name, old in v5.rewards.items():
+        new = v7.rewards[name]
+        assert (new.func, new.weight, new.params) == (old.func, old.weight, old.params)
+    rl = load_rl_cfg(V7)
+    assert rl.experiment_name == rl.run_name == "microduck_terrain_walk_v7"
+    assert rl.max_iterations == 2000 and rl.algorithm.symmetry_cfg == load_rl_cfg(V5).algorithm.symmetry_cfg
+    twin = V7.replace("-MicroDuck", "-Backlash-MicroDuck")
+    assert load_env_cfg(twin).scene.entities["robot"].spec_fn is get_backlash_spec
+    for task in (V7, twin):
+        cfg = load_env_cfg(task)
+        assert cfg.commands["twist"] == twist
+        assert not isinstance(load_env_cfg(task, play=True).commands["twist"], TerrainReverseCommandCfg)
+        act = cfg.scene.entities["robot"].articulation.actuators[0]
+        assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("fraction_per_side", 0.), ("fraction_per_side", -.01), ("fraction_per_side", .4),
+    ("fraction_per_side", float("nan")), ("reverse_fraction", 0.), ("reverse_fraction", .9),
+    ("init_velocity_prob", .1),
+])
+def test_v7_refuses_empty_or_overlapping_command_groups(field, value):
+    cfg = load_env_cfg(V7).commands["twist"]
+    setattr(cfg, field, value)
+    with pytest.raises(ValueError, match="Reserve reverse"):
+        cfg.build(None)
+
+
+def test_v7_disjoint_intervals_and_partial_resets(monkeypatch, capsys):
+    # Scramble the IDs to distinguish indices in the draw from indices in the scene.
+    n = 13
+    order = torch.tensor([7, 6, 5, 10, 12, 9, 1, 2, 3, 4, 8, 11])
+    sample = torch.tensor([.199, .20, .279, .28, .359, .36, .23, .23, .30, .30, .28, .20])
+    original = torch.tensor([[.1, -.1, .7]] * n)
+    original[8] = torch.tensor([0., 0., -.8])
+    original[11] = 0.
+    cmd = object.__new__(TerrainLateralCommand)
+    cmd._env = SimpleNamespace(num_envs=n, device="cpu")
+    cmd.cfg = load_env_cfg(V7).commands["twist"]
+    cmd.robot = SimpleNamespace(data=SimpleNamespace(heading_w=torch.arange(n).float()))
+    cmd.start_heading = torch.full((n,), -1.)
+    cmd.vel_command_b = original.clone()
+    cmd.vel_command_w = original.clone()
+    for i, role in enumerate(("standing", "forward", "world", "heading"), 1):
+        setattr(cmd, f"is_{role}_env", torch.arange(n) == i)
+
+    def refill(self, ids):
+        self.vel_command_b[ids] = original[ids]
+        self.vel_command_w[ids] = original[ids]
+
+    full = torch.cat([torch.tensor([.25]), sample])
+    draws = iter((sample, full, torch.ones(n)))
+    monkeypatch.setattr(terrain_mdp.VelocityCommandCommandOnly, "_resample_command", refill)
+    monkeypatch.setattr(torch, "rand", lambda *args, **kwargs: next(draws))
+    cmd._resample_command(order)
+    expected = original.clone()
+    expected[7] = torch.tensor([-.2, 0., 0.])
+    expected[[6, 5]] = torch.tensor([0., .2, 0.])
+    expected[[10, 12]] = torch.tensor([0., -.2, 0.])
+    for buf in (cmd.vel_command_b, cmd.vel_command_w):
+        torch.testing.assert_close(buf, expected)
+    assert cmd.start_heading[0] == -1
+    torch.testing.assert_close(cmd.start_heading[order], cmd.robot.data.heading_w[order])
+    assert not capsys.readouterr().out
+    cmd._resample_command(torch.cat([torch.tensor([0]), order]))
+    assert cmd.vel_command_b[0, 1] == .20
+    cmd._resample_command(torch.arange(n))
+    for buf in (cmd.vel_command_b, cmd.vel_command_w):
+        torch.testing.assert_close(buf, original)
+    out = capsys.readouterr().out
+    assert out.count("eligible=7 reverse=1") == 1
+    assert out.count("[terrain-v7] first draw n=13 left=3 right=2") == 1

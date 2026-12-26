@@ -111,14 +111,19 @@ class TerrainReverseCommand(mdp.VelocityCommandCommandOnly):
         moving = (velocity[:, :2] != 0).any(dim=1)
         eligible = moving & ~reserved
         draw = torch.rand(len(env_ids), device=self.device)
+        first = len(env_ids) == self._env.num_envs and not getattr(self, "_reported", False)
+        self._rehearse(env_ids, eligible, draw, first)
+        if first:
+            self._reported = True
+
+    def _rehearse(self, env_ids, eligible, draw, first):
         reverse = env_ids[eligible & (draw < self.cfg.reverse_fraction)]
         self.vel_command_b[reverse] = 0.
         self.vel_command_b[reverse, 0] = -.20
         self.vel_command_w[reverse] = self.vel_command_b[reverse]
-        if len(env_ids) == self._env.num_envs and not getattr(self, "_reported", False):
+        if first:
             print(f"[terrain-v2] first draw n={len(env_ids)} eligible={int(eligible.sum())}"
                   f" reverse={len(reverse)}", flush=True)
-            self._reported = True
 
 
 @dataclass(kw_only=True)
@@ -218,3 +223,45 @@ def make_microduck_terrain_v6_env_cfg(play: bool = False):
 
 MicroduckTerrainV6RlCfg = deepcopy(MicroduckTerrainV5RlCfg)
 MicroduckTerrainV6RlCfg.experiment_name = MicroduckTerrainV6RlCfg.run_name = "microduck_terrain_walk_v6"
+
+
+class TerrainLateralCommand(TerrainStraightForwardCommand):
+    """Use two disjoint intervals of the existing draw for pure body-frame strafing."""
+
+    def _rehearse(self, env_ids, eligible, draw, first):
+        super()._rehearse(env_ids, eligible, draw, first)
+        start = self.cfg.reverse_fraction
+        middle = start + self.cfg.fraction_per_side
+        end = middle + self.cfg.fraction_per_side
+        left = env_ids[eligible & (draw >= start) & (draw < middle)]
+        right = env_ids[eligible & (draw >= middle) & (draw < end)]
+        for ids, speed in ((left, .20), (right, -.20)):
+            self.vel_command_b[ids] = 0.
+            self.vel_command_b[ids, 1] = speed
+            self.vel_command_w[ids] = self.vel_command_b[ids]
+        if first:
+            print(f"[terrain-v7] first draw n={len(env_ids)} left={len(left)} right={len(right)}",
+                  flush=True)
+
+
+@dataclass(kw_only=True)
+class TerrainLateralCommandCfg(TerrainStraightForwardCommandCfg):
+    fraction_per_side: float = .08
+
+    def build(self, env):
+        if not (0. < self.reverse_fraction < self.reverse_fraction + 2 * self.fraction_per_side < 1.
+                and self.init_velocity_prob == 0.):
+            raise ValueError("Reserve reverse, both sides and ordinary movement without changing reset velocity")
+        return TerrainLateralCommand(self, env)
+
+
+def make_microduck_terrain_v7_env_cfg(play: bool = False):
+    """Compare pure lateral rehearsal with v5 at the original straight-walk weight."""
+    cfg = make_microduck_terrain_v5_env_cfg(play=play)
+    if not play:
+        cfg.commands["twist"] = TerrainLateralCommandCfg(**vars(cfg.commands["twist"]))
+    return cfg
+
+
+MicroduckTerrainV7RlCfg = deepcopy(MicroduckTerrainV5RlCfg)
+MicroduckTerrainV7RlCfg.experiment_name = MicroduckTerrainV7RlCfg.run_name = "microduck_terrain_walk_v7"
