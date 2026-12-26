@@ -26,9 +26,10 @@ V5 = "Mjlab-Velocity-Sym-Rough-V5-MicroDuck"
 V6 = "Mjlab-Velocity-Sym-Rough-V6-MicroDuck"
 V7 = "Mjlab-Velocity-Sym-Rough-V7-MicroDuck"
 V8 = "Mjlab-Velocity-Sym-Rough-V8-MicroDuck"
+V9 = "Mjlab-Velocity-Sym-Rough-V9-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -47,7 +48,10 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     cfg = record["args"]
     assert record["task_id"] == task
     assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
-    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task in (V7, V8))
+    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task in (V7, V8, V9))
+    if task == V9:
+        assert cfg.env.commands["twist"].fraction_per_side == .04
+        assert cfg.env.commands["twist"].side_slot_width == .08
     assert cfg.env.scene.num_envs == envs and cfg.agent.max_iterations == iterations
     assert cfg.agent.resume and cfg.agent.load_checkpoint == "base_ckpt.pt"
     strips = cfg.env.scene.terrain.terrain_generator.sub_terrains
@@ -532,6 +536,51 @@ def test_v8_adds_only_supported_lateral_progress_in_training():
         assert "lateral_walk_progress" not in load_env_cfg(task, play=True).rewards
         act = cfg.scene.entities["robot"].articulation.actuators[0]
         assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
+
+
+def test_v9_only_halves_side_rehearsal_in_training():
+    rl = load_rl_cfg(V9)
+    assert rl.run_name == rl.experiment_name == "microduck_terrain_walk_v9"
+    assert rl.max_iterations == 2000 and rl.algorithm.symmetry_cfg == load_rl_cfg(V8).algorithm.symmetry_cfg
+    twin = V9.replace("-MicroDuck", "-Backlash-MicroDuck")
+    assert load_env_cfg(twin).scene.entities["robot"].spec_fn is get_backlash_spec
+    for task in (V9, twin):
+        previous = task.replace("-V9-", "-V8-")
+        cfg, old = load_env_cfg(task), load_env_cfg(previous)
+        assert old.commands["twist"].fraction_per_side == .08
+        assert vars(cfg.commands["twist"]) == dict(vars(old.commands["twist"]), fraction_per_side=.04)
+        assert cfg.commands["twist"].reverse_fraction == .20
+        assert cfg.scene.terrain.terrain_generator == old.scene.terrain.terrain_generator
+        assert cfg.rewards.keys() == old.rewards.keys()
+        for name, before in old.rewards.items():
+            after = cfg.rewards[name]
+            assert (after.func, after.params, after.weight) == (before.func, before.params, before.weight)
+        act = cfg.scene.entities["robot"].articulation.actuators[0]
+        assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
+        play = load_env_cfg(task, play=True)
+        assert play.commands["twist"] == load_env_cfg(previous, play=True).commands["twist"]
+        assert "lateral_walk_progress" not in play.rewards
+
+
+def test_v9_reuses_the_draw_and_restores_unreserved_movement():
+    cmd = object.__new__(TerrainLateralCommand)
+    cmd.cfg = load_env_cfg(V9).commands["twist"]
+    sample = torch.tensor([.199, .20, .239, .24, .279, .28, .319, .32, .359, .36, .25, .35])
+    ids = torch.tensor([5, 1, 7, 3, 6, 4, 2, 0, 11, 8, 10, 9])
+    eligible = torch.tensor([True] * 10 + [False] * 2)
+    original = torch.tensor([[.11, -.15, .6]] * len(ids))
+    cmd.vel_command_b = original.clone()
+    cmd.vel_command_w = original.clone()
+    cmd._rehearse(ids, eligible, sample, False)
+    expected = original.clone()
+    expected[5] = torch.tensor([-.2, 0., 0.])
+    expected[[3, 6]] = torch.tensor([0., .2, 0.])
+    expected[[0, 11]] = torch.tensor([0., -.2, 0.])
+    for buf in (cmd.vel_command_b, cmd.vel_command_w):
+        torch.testing.assert_close(buf, expected)
+    cmd.cfg.fraction_per_side = .081
+    with pytest.raises(ValueError, match="Reserve reverse"):
+        cmd.cfg.build(None)
 
 
 def test_lateral_progress_rejects_turning_drift_and_unsupported_motion():

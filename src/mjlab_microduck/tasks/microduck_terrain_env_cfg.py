@@ -231,10 +231,11 @@ class TerrainLateralCommand(TerrainStraightForwardCommand):
     def _rehearse(self, env_ids, eligible, draw, first):
         super()._rehearse(env_ids, eligible, draw, first)
         start = self.cfg.reverse_fraction
-        middle = start + self.cfg.fraction_per_side
-        end = middle + self.cfg.fraction_per_side
-        left = env_ids[eligible & (draw >= start) & (draw < middle)]
-        right = env_ids[eligible & (draw >= middle) & (draw < end)]
+        width = self.cfg.side_slot_width
+        middle = start + width
+        skip = width - self.cfg.fraction_per_side
+        left = env_ids[eligible & (draw >= start + skip) & (draw < middle)]
+        right = env_ids[eligible & (draw >= middle + skip) & (draw < middle + width)]
         for ids, speed in ((left, .20), (right, -.20)):
             self.vel_command_b[ids] = 0.
             self.vel_command_b[ids, 1] = speed
@@ -248,8 +249,13 @@ class TerrainLateralCommand(TerrainStraightForwardCommand):
 class TerrainLateralCommandCfg(TerrainStraightForwardCommandCfg):
     fraction_per_side: float = .08
 
+    @property
+    def side_slot_width(self):
+        return self.fraction_per_side
+
     def build(self, env):
-        if not (0. < self.reverse_fraction < self.reverse_fraction + 2 * self.fraction_per_side < 1.
+        if not (0. < self.fraction_per_side <= self.side_slot_width
+                and 0. < self.reverse_fraction < self.reverse_fraction + 2 * self.side_slot_width < 1.
                 and self.init_velocity_prob == 0.):
             raise ValueError("Reserve reverse, both sides and ordinary movement without changing reset velocity")
         return TerrainLateralCommand(self, env)
@@ -281,3 +287,28 @@ def make_microduck_terrain_v8_env_cfg(play: bool = False):
 
 MicroduckTerrainV8RlCfg = deepcopy(MicroduckTerrainV7RlCfg)
 MicroduckTerrainV8RlCfg.experiment_name = MicroduckTerrainV8RlCfg.run_name = "microduck_terrain_walk_v8"
+
+
+@dataclass(kw_only=True)
+class TerrainReducedLateralCommandCfg(TerrainLateralCommandCfg):
+    """Keep the upper half of each v8 slot so neither side can switch direction."""
+
+    fraction_per_side: float = .04
+
+    @property
+    def side_slot_width(self):
+        return TerrainLateralCommandCfg.fraction_per_side
+
+
+def make_microduck_terrain_v9_env_cfg(play: bool = False):
+    """Return half of v8's pure-side draws to ordinary movement. Keep its rewards."""
+    cfg = make_microduck_terrain_v8_env_cfg(play=play)
+    if not play:
+        opts = vars(cfg.commands["twist"]).copy()
+        opts.pop("fraction_per_side")
+        cfg.commands["twist"] = TerrainReducedLateralCommandCfg(**opts)
+    return cfg
+
+
+MicroduckTerrainV9RlCfg = deepcopy(MicroduckTerrainV8RlCfg)
+MicroduckTerrainV9RlCfg.experiment_name = MicroduckTerrainV9RlCfg.run_name = "microduck_terrain_walk_v9"
