@@ -206,3 +206,15 @@ def make_microduck_terrain_v5_env_cfg(play: bool = False):
 
 MicroduckTerrainV5RlCfg = deepcopy(MicroduckTerrainV4RlCfg)
 MicroduckTerrainV5RlCfg.experiment_name = MicroduckTerrainV5RlCfg.run_name = "microduck_terrain_walk_v5"
+
+
+def make_microduck_terrain_v6_env_cfg(play: bool = False):
+    """Keep v5 verbatim (reverse rehearsal, 5 terrains, delay envelope, 4x mirror loss, level_head_walking); scale straight_walk_progress weight 1.5 -> 6.0."""
+    cfg = make_microduck_terrain_v5_env_cfg(play=play)
+    if not play:
+        cfg.rewards["straight_walk_progress"].weight = 6.0
+    return cfg
+
+
+MicroduckTerrainV6RlCfg = deepcopy(MicroduckTerrainV5RlCfg)
+MicroduckTerrainV6RlCfg.experiment_name = MicroduckTerrainV6RlCfg.run_name = "microduck_terrain_walk_v6"

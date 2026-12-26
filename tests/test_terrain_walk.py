@@ -22,9 +22,10 @@ V2 = "Mjlab-Velocity-Sym-Rough-V2-MicroDuck"
 V3 = "Mjlab-Velocity-Sym-Rough-V3-MicroDuck"
 V4 = "Mjlab-Velocity-Sym-Rough-V4-MicroDuck"
 V5 = "Mjlab-Velocity-Sym-Rough-V5-MicroDuck"
+V6 = "Mjlab-Velocity-Sym-Rough-V6-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -42,7 +43,7 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     record, = parsed
     cfg = record["args"]
     assert record["task_id"] == task
-    assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task in (V2, V3, V4, V5))
+    assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task in (V2, V3, V4, V5, V6))
     assert cfg.env.scene.num_envs == envs and cfg.agent.max_iterations == iterations
     assert cfg.agent.resume and cfg.agent.load_checkpoint == "base_ckpt.pt"
     strips = cfg.env.scene.terrain.terrain_generator.sub_terrains
@@ -396,3 +397,28 @@ def test_level_head_walking_reward_gating():
     assert sc[4].item() < 0.05
     assert sc[5].item() == 0.0
     assert sc[6].item() == 0.0
+
+
+def test_v6_single_factor_straight_walk_progress_weight_and_contract():
+    v5, v6 = load_env_cfg(V5), load_env_cfg(V6)
+    v5_play, v6_play = load_env_cfg(V5, play=True), load_env_cfg(V6, play=True)
+    assert isinstance(v6.commands["twist"], TerrainStraightForwardCommandCfg)
+    assert vars(v6.commands["twist"]) == vars(v5.commands["twist"])
+    assert not isinstance(v6_play.commands["twist"], TerrainReverseCommandCfg)
+    assert set(v6.rewards) == set(v5.rewards)
+    assert set(v6_play.rewards) == set(v5_play.rewards)
+    for k, term in v5.rewards.items():
+        assert v6.rewards[k].func is term.func
+        assert v6.rewards[k].params == term.params
+        if k == "straight_walk_progress":
+            assert term.weight == 1.5 and v6.rewards[k].weight == 6.0
+        else:
+            assert v6.rewards[k].weight == term.weight
+    rl_v6 = load_rl_cfg(V6)
+    assert rl_v6.algorithm.symmetry_cfg["mirror_loss_coeff"] == 2.0
+    assert rl_v6.experiment_name == "microduck_terrain_walk_v6"
+    assert rl_v6.max_iterations == 2000
+    bl = load_env_cfg("Mjlab-Velocity-Sym-Rough-V6-Backlash-MicroDuck")
+    assert bl.scene.entities["robot"].spec_fn is get_backlash_spec
+    act = bl.scene.entities["robot"].articulation.actuators[0]
+    assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
