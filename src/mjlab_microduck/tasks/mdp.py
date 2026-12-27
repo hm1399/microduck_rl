@@ -6883,10 +6883,14 @@ def straight_walk_progress(env: ManagerBasedRlEnv, width_deg: float = 12.) -> to
     return torch.where(good, (aligned * forward * tracking).nan_to_num(), 0.)
 
 
-def lateral_walk_progress(env: ManagerBasedRlEnv, width_deg: float = 12.) -> torch.Tensor:
+def lateral_walk_progress(
+    env: ManagerBasedRlEnv, width_deg: float = 12., recent_weight: float = 0.,
+) -> torch.Tensor:
     """Reward supported pure strafing along the lateral axis at command onset."""
     if not 0. < width_deg <= 90.:
         raise ValueError("Invalid lateral-walk heading width")
+    if not 0. <= recent_weight <= 1.:
+        raise ValueError("Invalid recent heading weight")
     data = env.scene[_DEFAULT_ASSET_CFG.name].data
     term = env.command_manager.get_term("twist")
     x, y, yaw = term.command.unbind(-1)
@@ -6908,6 +6912,13 @@ def lateral_walk_progress(env: ManagerBasedRlEnv, width_deg: float = 12.) -> tor
     upright = (height > .09) & (-data.projected_gravity_b[:, 2] > math.cos(math.radians(25)))
     supported = feet_grounded_reward(env, "feet_ground_contact") > 0
     value = speed * torch.exp(alignment - tracking)
+    if recent_weight:
+        # A small recent turn can earn partial credit, but progress and drift
+        # must still be measured on the original axes. Never reward facing back.
+        recent = data.heading_w - term.recent_heading
+        local = (recent.cos() - 1.) / (1. - math.cos(math.radians(width_deg)))
+        cap = recent_weight * delta.cos().clamp_min(0.)
+        value = torch.maximum(value, cap * speed * torch.exp(local - tracking))
     return torch.where(pure & supported & upright & torch.isfinite(value), value, 0.)
 
 

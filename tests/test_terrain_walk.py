@@ -13,7 +13,7 @@ from mjlab_microduck.robot.microduck_constants import get_backlash_spec, get_sta
 from mjlab_microduck.tasks import mdp as terrain_mdp
 from mjlab_microduck.tasks.microduck_terrain_env_cfg import (
     TerrainLateralCommand, TerrainLateralCommandCfg,
-    TerrainSyncedLateralCommand,
+    TerrainRecentLateralCommand, TerrainSyncedLateralCommand,
     TerrainReverseCommand, TerrainReverseCommandCfg, TerrainStraightForwardCommandCfg,
     WalkStripCfg, make_microduck_terrain_env_cfg,
 )
@@ -29,9 +29,10 @@ V7 = "Mjlab-Velocity-Sym-Rough-V7-MicroDuck"
 V8 = "Mjlab-Velocity-Sym-Rough-V8-MicroDuck"
 V9 = "Mjlab-Velocity-Sym-Rough-V9-MicroDuck"
 V10 = "Mjlab-Velocity-Sym-Rough-V10-MicroDuck"
+V11 = "Mjlab-Velocity-Sym-Rough-V11-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -50,7 +51,10 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     cfg = record["args"]
     assert record["task_id"] == task
     assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
-    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task in (V7, V8, V9, V10))
+    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task in (V7, V8, V9, V10, V11))
+    if task == V11:
+        assert cfg.env.commands["twist"].command_class is TerrainRecentLateralCommand
+        assert cfg.env.rewards["lateral_walk_progress"].params["recent_weight"] == .5
     if task == V10:
         assert cfg.env.commands["twist"].command_class is TerrainSyncedLateralCommand
         assert cfg.env.commands["twist"].fraction_per_side == .08
@@ -637,7 +641,66 @@ def test_v10_waits_for_forward_and_preserves_unselected_headings(monkeypatch):
     torch.testing.assert_close(cmd.start_heading, expected)
 
 
-def test_lateral_progress_rejects_turning_drift_and_unsupported_motion():
+def test_v11_changes_only_the_lateral_alignment_in_training():
+    rl = load_rl_cfg(V11)
+    assert rl.run_name == rl.experiment_name == "microduck_terrain_walk_v11"
+    assert rl.max_iterations == 2000 and rl.algorithm.symmetry_cfg == load_rl_cfg(V10).algorithm.symmetry_cfg
+    twin = V11.replace("-MicroDuck", "-Backlash-MicroDuck")
+    assert load_env_cfg(twin).scene.entities["robot"].spec_fn is get_backlash_spec
+    for task in (V11, twin):
+        original = task.replace("-V11-", "-V10-")
+        cfg, old = load_env_cfg(task), load_env_cfg(original)
+        assert vars(cfg.commands["twist"]) == vars(old.commands["twist"])
+        assert cfg.commands["twist"].command_class is TerrainRecentLateralCommand
+        assert old.commands["twist"].command_class is TerrainSyncedLateralCommand
+        assert cfg.scene.terrain.terrain_generator == old.scene.terrain.terrain_generator
+        assert cfg.rewards.keys() == old.rewards.keys()
+        for name, before in old.rewards.items():
+            after = cfg.rewards[name]
+            assert (after.func, after.weight) == (before.func, before.weight)
+            if name == "lateral_walk_progress":
+                assert after.params == dict(before.params, recent_weight=.5)
+            else:
+                assert after.params == before.params
+        act = cfg.scene.entities["robot"].articulation.actuators[0]
+        assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
+        play = load_env_cfg(task, play=True)
+        assert play.commands["twist"] == load_env_cfg(original, play=True).commands["twist"]
+        assert "lateral_walk_progress" not in play.rewards
+
+
+def test_v11_window_reads_only_refreshed_rows_at_reset_and_moves_once_per_step(monkeypatch):
+    def init(self, cfg, env):
+        self.start_heading = torch.zeros(3)
+        self._pending_heading = torch.zeros(3, dtype=torch.bool)
+        self.robot = SimpleNamespace(data=SimpleNamespace(heading_w=torch.full((3,), -2.)))
+
+    monkeypatch.setattr(TerrainSyncedLateralCommand, "__init__", init)
+    monkeypatch.setattr(TerrainLateralCommand, "_update_command", lambda self: None)
+    monkeypatch.setattr(TerrainReverseCommand, "_resample_command", lambda self, ids: None)
+    with pytest.raises(ValueError, match="50 Hz"):
+        TerrainRecentLateralCommand(None, SimpleNamespace(step_dt=.01))
+    cmd = TerrainRecentLateralCommand(None, SimpleNamespace(step_dt=.02))
+    cmd._resample_command(torch.arange(3))
+    cmd.robot.data.heading_w.zero_()
+    cmd._update_command()
+    for tick in range(1, 116):
+        # A reward is read before _update_command(), including the reset step.
+        expected = torch.full((3,), max(0, tick-50) * .01)
+        if tick > 60:
+            expected[1] = max(.60, (tick-50) * .01)
+        torch.testing.assert_close(cmd.recent_heading, expected)
+        torch.testing.assert_close(cmd.recent_heading, expected)
+        if tick == 60:
+            cmd._resample_command(torch.tensor([1]))
+        cmd.robot.data.heading_w.fill_(tick * .01)
+        cmd._update_command()
+        assert not cmd._pending_heading.any()
+    torch.testing.assert_close(cmd.start_heading, torch.tensor([0., .6, 0.]))
+
+
+@pytest.mark.parametrize("recent_weight", [0., .5])
+def test_lateral_progress_rejects_turning_drift_and_unsupported_motion(recent_weight):
     n = 22
     command = torch.tensor([[0., .2, 0.]]).repeat(n, 1)
     command[[1, 3], 1] = -.2
@@ -672,7 +735,10 @@ def test_lateral_progress_rejects_turning_drift_and_unsupported_motion():
 
     env = SimpleNamespace(scene=Scene(robot=SimpleNamespace(data=data)),
                           command_manager=SimpleNamespace(get_term=lambda _: term))
-    score = terrain_mdp.lateral_walk_progress(env)
+    if recent_weight:
+        term.recent_heading = heading.clone()
+        term.recent_heading[2:4] = 0.
+    score = terrain_mdp.lateral_walk_progress(env, recent_weight=recent_weight)
     assert score.shape == (n,) and torch.isfinite(score).all()
     assert torch.allclose(score[[0, 1, 4]], torch.ones(3))
     assert 0 < score[2] < 1 and score[2] == score[3]
@@ -680,3 +746,18 @@ def test_lateral_progress_rejects_turning_drift_and_unsupported_motion():
     assert (score[20:] < 1.).all()
     with pytest.raises(ValueError):
         terrain_mdp.lateral_walk_progress(env, width_deg=0.)
+    if not recent_weight:
+        return
+    # Both rows still move along their own original side axes. Only the first
+    # has stopped turning, so it can receive up to half credit at 60 degrees.
+    heading[2:4] = torch.tensor([torch.pi/3, -torch.pi/3])
+    term.recent_heading[2] = heading[2] - 2*torch.pi
+    old = terrain_mdp.lateral_walk_progress(env)
+    new = terrain_mdp.lateral_walk_progress(env, recent_weight=.5)
+    assert new[2].item() == pytest.approx(.25, abs=1e-6)
+    assert new[3] == old[3] and new[3] < 1e-6
+    heading[2] = term.recent_heading[2] = 2.
+    assert terrain_mdp.lateral_walk_progress(env, recent_weight=.5)[2] == terrain_mdp.lateral_walk_progress(env)[2]
+    for weight in (-.1, 1.1, float("nan")):
+        with pytest.raises(ValueError):
+            terrain_mdp.lateral_walk_progress(env, recent_weight=weight)

@@ -356,3 +356,46 @@ def make_microduck_terrain_v10_env_cfg(play: bool = False):
 
 MicroduckTerrainV10RlCfg = deepcopy(MicroduckTerrainV8RlCfg)
 MicroduckTerrainV10RlCfg.experiment_name = MicroduckTerrainV10RlCfg.run_name = "microduck_terrain_walk_v10"
+
+
+class TerrainRecentLateralCommand(TerrainSyncedLateralCommand):
+    """Keep one second of headings for lateral rewards, outside the observations."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        if abs(env.step_dt * 50 - 1.) > 1e-6:
+            raise ValueError("Terrain v11 requires a 50 Hz control clock")
+        self._headings = self.start_heading.repeat(50, 1)
+        self._oldest = 0
+
+    @property
+    def recent_heading(self):
+        return self._headings[self._oldest]
+
+    def _update_command(self):
+        # The parent captures the refreshed pose and clears the pending mask.
+        # Refill only the affected columns, including partial episode resets.
+        pending = self._pending_heading.clone()
+        super()._update_command()
+        self._headings.copy_(torch.where(pending, self.start_heading, self._headings))
+        # The reward has already run for this step. Reading it never advances time.
+        self.recent_heading.copy_(self.robot.data.heading_w)
+        self._oldest = (self._oldest + 1) % self._headings.shape[0]
+
+
+@dataclass(kw_only=True)
+class TerrainRecentLateralCommandCfg(TerrainSyncedLateralCommandCfg):
+    command_class = TerrainRecentLateralCommand
+
+
+def make_microduck_terrain_v11_env_cfg(play: bool = False):
+    """Keep the v10 command frame and supplement only the lateral alignment term."""
+    cfg = make_microduck_terrain_v10_env_cfg(play=play)
+    if not play:
+        cfg.commands["twist"] = TerrainRecentLateralCommandCfg(**vars(cfg.commands["twist"]))
+        cfg.rewards["lateral_walk_progress"].params["recent_weight"] = .5
+    return cfg
+
+
+MicroduckTerrainV11RlCfg = deepcopy(MicroduckTerrainV10RlCfg)
+MicroduckTerrainV11RlCfg.experiment_name = MicroduckTerrainV11RlCfg.run_name = "microduck_terrain_walk_v11"
