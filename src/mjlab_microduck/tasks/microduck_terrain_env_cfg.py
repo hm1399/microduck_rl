@@ -444,3 +444,19 @@ def make_microduck_terrain_v13_env_cfg(play: bool = False):
 
 MicroduckTerrainV13RlCfg = deepcopy(MicroduckTerrainV11RlCfg)
 MicroduckTerrainV13RlCfg.experiment_name = MicroduckTerrainV13RlCfg.run_name = "microduck_terrain_walk_v13"
+
+
+def make_microduck_terrain_v14_env_cfg(play: bool = False):
+    """Use v11 timing and charge persistent yaw on pure side commands only."""
+    cfg = make_microduck_terrain_v11_env_cfg(play=play)
+    if not play:
+        cfg.rewards["lateral_yaw_drift"] = RewardTermCfg(
+            func=mdp.lateral_yaw_drift,
+            weight=-.5,
+            params={"width_deg": 24.},
+        )
+    return cfg
+
+
+MicroduckTerrainV14RlCfg = deepcopy(MicroduckTerrainV11RlCfg)
+MicroduckTerrainV14RlCfg.experiment_name = MicroduckTerrainV14RlCfg.run_name = "microduck_terrain_walk_v14"

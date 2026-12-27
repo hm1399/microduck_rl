@@ -6883,6 +6883,31 @@ def straight_walk_progress(env: ManagerBasedRlEnv, width_deg: float = 12.) -> to
     return torch.where(good, (aligned * forward * tracking).nan_to_num(), 0.)
 
 
+def _pure_lateral_command(term) -> torch.Tensor:
+    """The two exact body-frame commands used for terrain side rehearsal."""
+    x, y, yaw = term.command.unbind(-1)
+    return ((x == 0.) & (y.abs() == .20) & (yaw == 0.)
+            & ~term.is_standing_env & ~term.is_forward_env
+            & ~term.is_heading_env & ~term.is_world_env)
+
+
+def lateral_yaw_drift(env: ManagerBasedRlEnv, width_deg: float = 24.) -> torch.Tensor:
+    """Bounded cost of net turning over the last second of a side command.
+
+    Apply a negative weight. The command's existing heading buffer is reset on
+    resampling. Its clipped history covers only this command, even after falls.
+    Keep charging during slow or unsupported steps so turning cannot switch it off.
+    """
+    if not 0. < width_deg <= 90.:
+        raise ValueError("Invalid lateral yaw width")
+    term = env.command_manager.get_term("twist")
+    delta = env.scene[_DEFAULT_ASSET_CFG.name].data.heading_w - term.recent_heading
+    # Chord distance is periodic and avoids cancellation for small angles.
+    ratio = torch.sin(.5 * delta) / math.sin(.5 * math.radians(width_deg))
+    cost = -torch.expm1(-ratio.square())
+    return torch.where(_pure_lateral_command(term), cost.nan_to_num(nan=1.), 0.)
+
+
 def lateral_walk_progress(
     env: ManagerBasedRlEnv, width_deg: float = 12., recent_weight: float = 0.,
 ) -> torch.Tensor:
@@ -6893,10 +6918,8 @@ def lateral_walk_progress(
         raise ValueError("Invalid recent heading weight")
     data = env.scene[_DEFAULT_ASSET_CFG.name].data
     term = env.command_manager.get_term("twist")
-    x, y, yaw = term.command.unbind(-1)
-    pure = ((x == 0.) & (y.abs() == .20) & (yaw == 0.)
-            & ~term.is_standing_env & ~term.is_forward_env
-            & ~term.is_heading_env & ~term.is_world_env)
+    pure = _pure_lateral_command(term)
+    y = term.command[:, 1]
     # A rotating body frame can report progress through a full circle.
     # The command's original heading stays private to the training reward.
     start = term.start_heading

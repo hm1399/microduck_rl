@@ -32,9 +32,10 @@ V10 = "Mjlab-Velocity-Sym-Rough-V10-MicroDuck"
 V11 = "Mjlab-Velocity-Sym-Rough-V11-MicroDuck"
 V12 = "Mjlab-Velocity-Sym-Rough-V12-MicroDuck"
 V13 = "Mjlab-Velocity-Sym-Rough-V13-MicroDuck"
+V14 = "Mjlab-Velocity-Sym-Rough-V14-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -53,8 +54,9 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     cfg = record["args"]
     assert record["task_id"] == task
     assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
-    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task in (V7, V8, V9, V10, V11, V12, V13))
-    if task in (V11, V12, V13):
+    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task in (V7, V8, V9, V10, V11, V12, V13, V14))
+    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task == V14)
+    if task in (V11, V12, V13, V14):
         assert cfg.env.commands["twist"].command_class is TerrainRecentLateralCommand
         assert cfg.env.rewards["lateral_walk_progress"].params["recent_weight"] == .5
         act, = cfg.env.scene.entities["robot"].articulation.actuators
@@ -801,6 +803,61 @@ def test_lateral_progress_rejects_turning_drift_and_unsupported_motion(recent_we
     for weight in (-.1, 1.1, float("nan")):
         with pytest.raises(ValueError):
             terrain_mdp.lateral_walk_progress(env, recent_weight=weight)
+
+
+@pytest.mark.parametrize("backlash", [False, True])
+def test_v14_adds_only_a_training_turn_cost_to_v11(backlash):
+    def task(name):
+        return name.replace("-MicroDuck", "-Backlash-MicroDuck") if backlash else name
+
+    before, after = (load_env_cfg(task(k)) for k in (V11, V14))
+    assert after.commands == before.commands and after.observations == before.observations
+    assert after.scene.terrain.terrain_generator == before.scene.terrain.terrain_generator
+    assert after.scene.entities["robot"].spec_fn is (get_backlash_spec if backlash else get_standup_spec)
+    old, new = (cfg.scene.entities["robot"].articulation.actuators[0] for cfg in (before, after))
+    assert vars(new) == vars(old) and new.immediate_target_stride == 0
+    assert (new.delay_min_lag, new.delay_max_lag, new.delay_update_period) == (0, 6, 200)
+    assert after.rewards.keys() == before.rewards.keys() | {"lateral_yaw_drift"}
+    assert all(after.rewards[k] == v for k, v in before.rewards.items())
+    cost = after.rewards["lateral_yaw_drift"]
+    assert cost.func is terrain_mdp.lateral_yaw_drift
+    assert cost.weight == -.5 and cost.params == {"width_deg": 24.}
+    rl = load_rl_cfg(task(V14))
+    assert rl.run_name == rl.experiment_name == "microduck_terrain_walk_v14"
+    assert rl.max_iterations == 2000 and rl.algorithm.symmetry_cfg == load_rl_cfg(task(V11)).algorithm.symmetry_cfg
+    previous, play = (load_env_cfg(task(k), play=True) for k in (V11, V14))
+    assert play.commands == previous.commands and play.rewards == previous.rewards
+    assert play.scene.entities["robot"].articulation.actuators == previous.scene.entities["robot"].articulation.actuators
+
+
+def test_v14_turn_cost_is_symmetric_periodic_and_only_for_side_rehearsal():
+    n = 17
+    command = torch.tensor([[0., .20, 0.]]).repeat(n, 1)
+    command[[2, 4], 1] = -.20
+    command[7:12] = torch.tensor([[0., 0., 0.], [.3, 0., 0.], [-.2, 0., 0.],
+                                  [.2, .2, 0.], [0., .2, .1]])
+    command[16, 1] = .19
+    yaw = torch.deg2rad(torch.full((n,), 24.))
+    yaw[:7] = torch.deg2rad(torch.tensor([0., 24., -24., -179., 179., 180., float("nan")]))
+    recent = torch.zeros(n)
+    recent[3:5] = torch.deg2rad(torch.tensor([179., -179.]))
+    term = SimpleNamespace(command=command, recent_heading=recent, is_standing_env=torch.arange(n) == 12,
+                           is_forward_env=torch.arange(n) == 13, is_heading_env=torch.arange(n) == 14,
+                           is_world_env=torch.arange(n) == 15)
+    robot = SimpleNamespace(data=SimpleNamespace(heading_w=yaw))
+    env = SimpleNamespace(scene={"robot": robot}, command_manager=SimpleNamespace(get_term=lambda _: term))
+    cost = terrain_mdp.lateral_yaw_drift(env)
+    assert torch.isfinite(cost).all() and (cost >= 0).all() and (cost <= 1).all()
+    assert cost[0] == 0 and cost[1] == cost[2] and cost[1].item() == pytest.approx(1 - np.exp(-1))
+    assert cost[3] == cost[4] and 0 < cost[3] < .01
+    assert cost[5] > .99 and cost[6] == 1 and (cost[7:] == 0).all()
+    assert torch.equal(cost, terrain_mdp.lateral_yaw_drift(env))
+    # An old heading changes the cost even with the same current orientation.
+    recent[1] = yaw[1]
+    assert terrain_mdp.lateral_yaw_drift(env)[1] == 0
+    for width in (0., -1., 91., float("nan")):
+        with pytest.raises(ValueError, match="yaw width"):
+            terrain_mdp.lateral_yaw_drift(env, width_deg=width)
 
 
 @pytest.mark.parametrize("backlash", [False, True])
