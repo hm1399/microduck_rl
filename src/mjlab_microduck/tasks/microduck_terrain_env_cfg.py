@@ -399,3 +399,27 @@ def make_microduck_terrain_v11_env_cfg(play: bool = False):
 
 MicroduckTerrainV11RlCfg = deepcopy(MicroduckTerrainV10RlCfg)
 MicroduckTerrainV11RlCfg.experiment_name = MicroduckTerrainV11RlCfg.run_name = "microduck_terrain_walk_v11"
+
+
+def set_terrain_v12_target_period(cfg):
+    """Apply to the task-local BAM config, including after a backlash robot swap."""
+    act, = cfg.scene.entities["robot"].articulation.actuators
+    if (cfg.decimation != 4 or abs(cfg.sim.mujoco.timestep - .005) > 1e-9
+            or (act.delay_min_lag, act.delay_max_lag, act.delay_hold_prob,
+                act.delay_per_env_phase) != (0, 6, 0., True)):
+        raise ValueError("Terrain v12 requires the 200 Hz staggered target delay envelope")
+    # Count target writes. Partial episode resets add a batch write, so
+    # 1,000 writes take five seconds only without intervening resets.
+    act.delay_update_period = 1000
+
+
+def make_microduck_terrain_v12_env_cfg(play: bool = False):
+    """Keep v11 intact except for the training actuator lag refresh interval."""
+    cfg = make_microduck_terrain_v11_env_cfg(play=play)
+    if not play:
+        set_terrain_v12_target_period(cfg)
+    return cfg
+
+
+MicroduckTerrainV12RlCfg = deepcopy(MicroduckTerrainV11RlCfg)
+MicroduckTerrainV12RlCfg.experiment_name = MicroduckTerrainV12RlCfg.run_name = "microduck_terrain_walk_v12"

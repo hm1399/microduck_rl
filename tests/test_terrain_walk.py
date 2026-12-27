@@ -15,7 +15,7 @@ from mjlab_microduck.tasks.microduck_terrain_env_cfg import (
     TerrainLateralCommand, TerrainLateralCommandCfg,
     TerrainRecentLateralCommand, TerrainSyncedLateralCommand,
     TerrainReverseCommand, TerrainReverseCommandCfg, TerrainStraightForwardCommandCfg,
-    WalkStripCfg, make_microduck_terrain_env_cfg,
+    WalkStripCfg, make_microduck_terrain_env_cfg, set_terrain_v12_target_period,
 )
 from mjlab_microduck.terrain import deck
 
@@ -30,9 +30,10 @@ V8 = "Mjlab-Velocity-Sym-Rough-V8-MicroDuck"
 V9 = "Mjlab-Velocity-Sym-Rough-V9-MicroDuck"
 V10 = "Mjlab-Velocity-Sym-Rough-V10-MicroDuck"
 V11 = "Mjlab-Velocity-Sym-Rough-V11-MicroDuck"
+V12 = "Mjlab-Velocity-Sym-Rough-V12-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -51,10 +52,12 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     cfg = record["args"]
     assert record["task_id"] == task
     assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
-    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task in (V7, V8, V9, V10, V11))
-    if task == V11:
+    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task in (V7, V8, V9, V10, V11, V12))
+    if task in (V11, V12):
         assert cfg.env.commands["twist"].command_class is TerrainRecentLateralCommand
         assert cfg.env.rewards["lateral_walk_progress"].params["recent_weight"] == .5
+        act, = cfg.env.scene.entities["robot"].articulation.actuators
+        assert act.delay_update_period == (1000 if task == V12 else 200)
     if task == V10:
         assert cfg.env.commands["twist"].command_class is TerrainSyncedLateralCommand
         assert cfg.env.commands["twist"].fraction_per_side == .08
@@ -667,6 +670,41 @@ def test_v11_changes_only_the_lateral_alignment_in_training():
         play = load_env_cfg(task, play=True)
         assert play.commands["twist"] == load_env_cfg(original, play=True).commands["twist"]
         assert "lateral_walk_progress" not in play.rewards
+
+
+@pytest.mark.parametrize("backlash", [False, True])
+def test_v12_only_changes_training_target_lag_period(backlash):
+    def task(name):
+        return name.replace("-MicroDuck", "-Backlash-MicroDuck") if backlash else name
+
+    before, after = (load_env_cfg(task(k)) for k in (V11, V12))
+    rl = load_rl_cfg(task(V12))
+    assert rl.run_name == rl.experiment_name == "microduck_terrain_walk_v12"
+    assert rl.max_iterations == 2000 and rl.algorithm.symmetry_cfg == load_rl_cfg(task(V11)).algorithm.symmetry_cfg
+    assert after.scene.entities["robot"].spec_fn is (get_backlash_spec if backlash else get_standup_spec)
+    old, new = (cfg.scene.entities["robot"].articulation.actuators[0] for cfg in (before, after))
+    assert (old.delay_update_period, new.delay_update_period) == (200, 1000)
+    assert vars(new) == dict(vars(old), delay_update_period=1000)
+    assert new.delay_update_period * after.sim.mujoco.timestep == pytest.approx(5.)
+    assert after.commands == before.commands
+    assert after.rewards == before.rewards
+    assert after.scene.terrain.terrain_generator == before.scene.terrain.terrain_generator
+    assert after.observations["actor"].terms["joint_vel"] == before.observations["actor"].terms["joint_vel"]
+    previous, play = (load_env_cfg(task(k), play=True) for k in (V11, V12))
+    assert play.scene.entities["robot"].articulation.actuators == previous.scene.entities["robot"].articulation.actuators
+    assert play.commands == previous.commands and play.rewards == previous.rewards
+    assert "lateral_walk_progress" not in play.rewards
+
+
+def test_v12_guard_preserves_other_timing_contracts():
+    cfg = load_env_cfg(V12)
+    cfg.sim.mujoco.timestep = .01
+    with pytest.raises(ValueError, match="200 Hz"):
+        set_terrain_v12_target_period(cfg)
+    cfg = load_env_cfg(V12)
+    cfg.scene.entities["robot"].articulation.actuators[0].delay_per_env_phase = False
+    with pytest.raises(ValueError, match="staggered"):
+        set_terrain_v12_target_period(cfg)
 
 
 def test_v11_window_reads_only_refreshed_rows_at_reset_and_moves_once_per_step(monkeypatch):
