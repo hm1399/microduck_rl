@@ -31,9 +31,10 @@ V9 = "Mjlab-Velocity-Sym-Rough-V9-MicroDuck"
 V10 = "Mjlab-Velocity-Sym-Rough-V10-MicroDuck"
 V11 = "Mjlab-Velocity-Sym-Rough-V11-MicroDuck"
 V12 = "Mjlab-Velocity-Sym-Rough-V12-MicroDuck"
+V13 = "Mjlab-Velocity-Sym-Rough-V13-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -52,12 +53,13 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     cfg = record["args"]
     assert record["task_id"] == task
     assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
-    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task in (V7, V8, V9, V10, V11, V12))
-    if task in (V11, V12):
+    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task in (V7, V8, V9, V10, V11, V12, V13))
+    if task in (V11, V12, V13):
         assert cfg.env.commands["twist"].command_class is TerrainRecentLateralCommand
         assert cfg.env.rewards["lateral_walk_progress"].params["recent_weight"] == .5
         act, = cfg.env.scene.entities["robot"].articulation.actuators
         assert act.delay_update_period == (1000 if task == V12 else 200)
+        assert act.immediate_target_stride == (8 if task == V13 else 0)
     if task == V10:
         assert cfg.env.commands["twist"].command_class is TerrainSyncedLateralCommand
         assert cfg.env.commands["twist"].fraction_per_side == .08
@@ -799,3 +801,52 @@ def test_lateral_progress_rejects_turning_drift_and_unsupported_motion(recent_we
     for weight in (-.1, 1.1, float("nan")):
         with pytest.raises(ValueError):
             terrain_mdp.lateral_walk_progress(env, recent_weight=weight)
+
+
+@pytest.mark.parametrize("backlash", [False, True])
+def test_v13_target_mix_is_training_only(backlash):
+    def task(name):
+        return name.replace("-MicroDuck", "-Backlash-MicroDuck") if backlash else name
+
+    before, after = (load_env_cfg(task(k)) for k in (V11, V13))
+    old, new = (cfg.scene.entities["robot"].articulation.actuators[0] for cfg in (before, after))
+    assert old.immediate_target_stride == 0
+    assert type(new) is type(old) and vars(new) == dict(vars(old), immediate_target_stride=8)
+    assert after.commands == before.commands and after.rewards == before.rewards
+    assert after.observations == before.observations
+    assert after.scene.terrain.terrain_generator == before.scene.terrain.terrain_generator
+    rl = load_rl_cfg(task(V13))
+    assert rl.run_name == rl.experiment_name == "microduck_terrain_walk_v13"
+    assert rl.max_iterations == 2000 and rl.algorithm.symmetry_cfg == load_rl_cfg(task(V11)).algorithm.symmetry_cfg
+    previous, play = (load_env_cfg(task(k), play=True) for k in (V11, V13))
+    assert play.scene.entities["robot"].articulation.actuators == previous.scene.entities["robot"].articulation.actuators
+    assert play.scene.entities["robot"].articulation.actuators[0].immediate_target_stride == 0
+    assert play.commands == previous.commands and play.rewards == previous.rewards
+
+
+@pytest.mark.parametrize("stride", [0, 8])
+def test_mixed_bam_delivers_only_selected_position_targets(monkeypatch, stride):
+    from bam.mjlab import BamActuator
+    from mjlab.actuator.actuator import ActuatorCmd
+    from mjlab_microduck.actuator.friction_dr_bam import FrictionDRBamActuator
+
+    drive = object.__new__(FrictionDRBamActuator)
+    drive.cfg = SimpleNamespace(immediate_target_stride=stride)
+    rows = torch.arange(17) % 8 == 0
+    if stride:
+        drive._immediate_rows = rows[:, None]
+    seen = []
+    def delayed(self, cmd):
+        seen.append(cmd)
+        return ActuatorCmd(-cmd.position_target, cmd.velocity_target, cmd.effort_target, cmd.pos, cmd.vel)
+    monkeypatch.setattr(BamActuator, "apply_delay", delayed)
+    for i in range(3):
+        cmd = ActuatorCmd(*(torch.full((17, 14), float(i + j + 1)) for j in range(5)))
+        got = drive.apply_delay(cmd)
+        assert seen[-1] is cmd and len(seen) == i + 1
+        expected = -cmd.position_target
+        if stride:
+            expected[rows] = cmd.position_target[rows]
+        assert torch.equal(got.position_target, expected)
+        assert got.pos is cmd.pos and got.vel is cmd.vel
+        assert got.velocity_target is cmd.velocity_target and got.effort_target is cmd.effort_target

@@ -423,3 +423,24 @@ def make_microduck_terrain_v12_env_cfg(play: bool = False):
 
 MicroduckTerrainV12RlCfg = deepcopy(MicroduckTerrainV11RlCfg)
 MicroduckTerrainV12RlCfg.experiment_name = MicroduckTerrainV12RlCfg.run_name = "microduck_terrain_walk_v12"
+
+
+def set_terrain_v13_target_mix(cfg):
+    """Keep v11 lag draws but always deliver current targets to one row in eight."""
+    act, = cfg.scene.entities["robot"].articulation.actuators
+    if (act.delay_min_lag, act.delay_max_lag, act.delay_update_period,
+            act.delay_per_env_phase, act.delay_hold_prob) != (0, 6, 200, True, 0.):
+        raise ValueError("Terrain v13 requires the v11 actuator delay distribution")
+    act.immediate_target_stride = 8
+
+
+def make_microduck_terrain_v13_env_cfg(play: bool = False):
+    """Use a persistent immediate-target subset only during terrain training."""
+    cfg = make_microduck_terrain_v11_env_cfg(play=play)
+    if not play:
+        set_terrain_v13_target_mix(cfg)
+    return cfg
+
+
+MicroduckTerrainV13RlCfg = deepcopy(MicroduckTerrainV11RlCfg)
+MicroduckTerrainV13RlCfg.experiment_name = MicroduckTerrainV13RlCfg.run_name = "microduck_terrain_walk_v13"

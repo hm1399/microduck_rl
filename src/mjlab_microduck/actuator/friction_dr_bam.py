@@ -34,6 +34,25 @@ class FrictionDRBamActuator(BamActuator):
         self.friction_scale = torch.ones_like(self.kp_scale)
         self.default_friction_scale = self.friction_scale.clone()
 
+        if self.cfg.immediate_target_stride:
+            stride = self.cfg.immediate_target_stride
+            if stride < 2 or self.command_field != "position" or self._delay_buffer is None:
+                raise ValueError("Mixed target timing requires delayed position control and stride >= 2")
+            n = self.kp_scale.shape[0]
+            self._immediate_rows = (torch.arange(n, device=device) % stride == 0)[:, None]
+            print(f"[bam] immediate targets={(n + stride - 1) // stride}/{n} stride={stride}", flush=True)
+
+    def apply_delay(self, cmd: ActuatorCmd) -> ActuatorCmd:
+        # Always advance every row, including on extra writes at partial resets.
+        # The selected rows bypass only the returned position target. Feedback,
+        # the buffer state and its random draws are identical to the base path.
+        delayed = super().apply_delay(cmd)
+        if not self.cfg.immediate_target_stride:
+            return delayed
+        return dataclasses.replace(delayed, position_target=torch.where(
+            self._immediate_rows, cmd.position_target, delayed.position_target,
+        ))
+
     def _compute_friction_budget(
         self,
         motor_torque: torch.Tensor,
@@ -56,6 +75,10 @@ class FrictionDRBamActuator(BamActuator):
 @dataclass(kw_only=True)
 class FrictionDRBamActuatorCfg(BamActuatorCfg):
     """Drop-in for BamActuatorCfg that builds a friction-DR-capable actuator."""
+
+    # Zero keeps standard BAM timing. Otherwise row 0 and every Nth row
+    # thereafter receive the current position target throughout training.
+    immediate_target_stride: int = 0
 
     def build(self, entity, target_ids, target_names) -> FrictionDRBamActuator:
         return FrictionDRBamActuator(self, entity, target_ids, target_names)
