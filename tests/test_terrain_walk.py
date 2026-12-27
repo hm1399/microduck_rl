@@ -13,6 +13,7 @@ from mjlab_microduck.robot.microduck_constants import get_backlash_spec, get_sta
 from mjlab_microduck.tasks import mdp as terrain_mdp
 from mjlab_microduck.tasks.microduck_terrain_env_cfg import (
     TerrainLateralCommand, TerrainLateralCommandCfg,
+    TerrainSyncedLateralCommand,
     TerrainReverseCommand, TerrainReverseCommandCfg, TerrainStraightForwardCommandCfg,
     WalkStripCfg, make_microduck_terrain_env_cfg,
 )
@@ -27,9 +28,10 @@ V6 = "Mjlab-Velocity-Sym-Rough-V6-MicroDuck"
 V7 = "Mjlab-Velocity-Sym-Rough-V7-MicroDuck"
 V8 = "Mjlab-Velocity-Sym-Rough-V8-MicroDuck"
 V9 = "Mjlab-Velocity-Sym-Rough-V9-MicroDuck"
+V10 = "Mjlab-Velocity-Sym-Rough-V10-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -48,7 +50,10 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     cfg = record["args"]
     assert record["task_id"] == task
     assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
-    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task in (V7, V8, V9))
+    assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (task in (V7, V8, V9, V10))
+    if task == V10:
+        assert cfg.env.commands["twist"].command_class is TerrainSyncedLateralCommand
+        assert cfg.env.commands["twist"].fraction_per_side == .08
     if task == V9:
         assert cfg.env.commands["twist"].fraction_per_side == .04
         assert cfg.env.commands["twist"].side_slot_width == .08
@@ -581,6 +586,55 @@ def test_v9_reuses_the_draw_and_restores_unreserved_movement():
     cmd.cfg.fraction_per_side = .081
     with pytest.raises(ValueError, match="Reserve reverse"):
         cmd.cfg.build(None)
+
+
+def test_v10_retains_v8_commands_and_all_reward_parameters():
+    rl = load_rl_cfg(V10)
+    assert rl.run_name == rl.experiment_name == "microduck_terrain_walk_v10"
+    assert rl.max_iterations == 2000 and rl.algorithm.symmetry_cfg == load_rl_cfg(V8).algorithm.symmetry_cfg
+    twin = V10.replace("-MicroDuck", "-Backlash-MicroDuck")
+    assert load_env_cfg(twin).scene.entities["robot"].spec_fn is get_backlash_spec
+    for task in (V10, twin):
+        original = task.replace("-V10-", "-V8-")
+        cfg, old = load_env_cfg(task), load_env_cfg(original)
+        assert vars(cfg.commands["twist"]) == vars(old.commands["twist"])
+        assert cfg.commands["twist"].command_class is TerrainSyncedLateralCommand
+        assert old.commands["twist"].command_class is TerrainLateralCommand
+        assert cfg.scene.terrain.terrain_generator == old.scene.terrain.terrain_generator
+        assert cfg.rewards.keys() == old.rewards.keys()
+        for name, before in old.rewards.items():
+            after = cfg.rewards[name]
+            assert (after.func, after.params, after.weight) == (before.func, before.params, before.weight)
+        act = cfg.scene.entities["robot"].articulation.actuators[0]
+        assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
+        play = load_env_cfg(task, play=True)
+        assert play.commands["twist"] == load_env_cfg(original, play=True).commands["twist"]
+        assert "lateral_walk_progress" not in play.rewards
+
+
+def test_v10_waits_for_forward_and_preserves_unselected_headings(monkeypatch):
+    cmd = object.__new__(TerrainSyncedLateralCommand)
+    cmd.robot = SimpleNamespace(data=SimpleNamespace(heading_w=torch.full((4,), -2.)))
+    cmd.start_heading = torch.tensor([1., 2., 3., 4.])
+    cmd._pending_heading = torch.zeros(4, dtype=torch.bool)
+    monkeypatch.setattr(TerrainLateralCommand, "_update_command", lambda self: None)
+    monkeypatch.setattr(TerrainReverseCommand, "_resample_command", lambda self, ids: None)
+    # Newly reset rows still have the previous orientation when the command is drawn.
+    cmd._resample_command(torch.tensor([3, 1]))
+    cmd._resample_command(torch.tensor([2]))
+    torch.testing.assert_close(cmd.start_heading, torch.tensor([1., 2., 3., 4.]))
+    cmd.robot.data.heading_w = torch.tensor([-1., -.5, .1, 3.12])
+    cmd._update_command()
+    expected = torch.tensor([1., -.5, .1, 3.12])
+    torch.testing.assert_close(cmd.start_heading, expected)
+    assert not cmd._pending_heading.any()
+    cmd.robot.data.heading_w.fill_(-3.12)
+    cmd._update_command()
+    torch.testing.assert_close(cmd.start_heading, expected)
+    cmd._resample_command(torch.tensor([0]))
+    cmd._update_command()
+    expected[0] = -3.12
+    torch.testing.assert_close(cmd.start_heading, expected)
 
 
 def test_lateral_progress_rejects_turning_drift_and_unsupported_motion():

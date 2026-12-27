@@ -156,6 +156,10 @@ class TerrainStraightForwardCommand(TerrainReverseCommand):
 
     def _resample_command(self, env_ids):
         super()._resample_command(env_ids)
+        self._on_new_twist(env_ids)
+
+    def _on_new_twist(self, env_ids):
+        # Preserve the original heading capture timing in already trained tasks.
         self.start_heading[env_ids] = self.robot.data.heading_w[env_ids]
 
 
@@ -248,6 +252,7 @@ class TerrainLateralCommand(TerrainStraightForwardCommand):
 @dataclass(kw_only=True)
 class TerrainLateralCommandCfg(TerrainStraightForwardCommandCfg):
     fraction_per_side: float = .08
+    command_class = TerrainLateralCommand
 
     @property
     def side_slot_width(self):
@@ -258,7 +263,7 @@ class TerrainLateralCommandCfg(TerrainStraightForwardCommandCfg):
                 and 0. < self.reverse_fraction < self.reverse_fraction + 2 * self.side_slot_width < 1.
                 and self.init_velocity_prob == 0.):
             raise ValueError("Reserve reverse, both sides and ordinary movement without changing reset velocity")
-        return TerrainLateralCommand(self, env)
+        return self.command_class(self, env)
 
 
 def make_microduck_terrain_v7_env_cfg(play: bool = False):
@@ -312,3 +317,42 @@ def make_microduck_terrain_v9_env_cfg(play: bool = False):
 
 MicroduckTerrainV9RlCfg = deepcopy(MicroduckTerrainV8RlCfg)
 MicroduckTerrainV9RlCfg.experiment_name = MicroduckTerrainV9RlCfg.run_name = "microduck_terrain_walk_v9"
+
+
+class TerrainSyncedLateralCommand(TerrainLateralCommand):
+    """Capture command-start heading once the reset pose has reached xquat."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self._pending_heading = torch.zeros_like(self.start_heading, dtype=torch.bool)
+
+    def _on_new_twist(self, env_ids):
+        # On reset, mjlab samples the twist before sim.forward() refreshes
+        # the derived root orientation. Only flag the sampled environments.
+        self._pending_heading[env_ids] = True
+
+    def _update_command(self):
+        super()._update_command()
+        # This hook runs after forward(), also on ordinary command resampling.
+        # Never move the reference while an existing command is in progress.
+        self.start_heading.copy_(torch.where(
+            self._pending_heading, self.robot.data.heading_w, self.start_heading,
+        ))
+        self._pending_heading.zero_()
+
+
+@dataclass(kw_only=True)
+class TerrainSyncedLateralCommandCfg(TerrainLateralCommandCfg):
+    command_class = TerrainSyncedLateralCommand
+
+
+def make_microduck_terrain_v10_env_cfg(play: bool = False):
+    """Use v8 draws and rewards with the post-forward command-start heading."""
+    cfg = make_microduck_terrain_v8_env_cfg(play=play)
+    if not play:
+        cfg.commands["twist"] = TerrainSyncedLateralCommandCfg(**vars(cfg.commands["twist"]))
+    return cfg
+
+
+MicroduckTerrainV10RlCfg = deepcopy(MicroduckTerrainV8RlCfg)
+MicroduckTerrainV10RlCfg.experiment_name = MicroduckTerrainV10RlCfg.run_name = "microduck_terrain_walk_v10"
