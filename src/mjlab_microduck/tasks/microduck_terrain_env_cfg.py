@@ -460,3 +460,8 @@ def make_microduck_terrain_v14_env_cfg(play: bool = False):
 
 MicroduckTerrainV14RlCfg = deepcopy(MicroduckTerrainV11RlCfg)
 MicroduckTerrainV14RlCfg.experiment_name = MicroduckTerrainV14RlCfg.run_name = "microduck_terrain_walk_v14"
+
+# v15 reuses the v14 environment (including play and backlash) verbatim.
+MicroduckTerrainV15RlCfg = deepcopy(MicroduckTerrainV14RlCfg)
+MicroduckTerrainV15RlCfg.experiment_name = MicroduckTerrainV15RlCfg.run_name = "microduck_terrain_walk_v15"
+MicroduckTerrainV15RlCfg.algorithm.symmetry_cfg["mirror_loss_coeff"] = 4.0

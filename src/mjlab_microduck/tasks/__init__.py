@@ -16,6 +16,13 @@ class MicroduckOnPolicyRunner(VelocityOnPolicyRunner):
 
     def __init__(self, env, train_cfg: dict, log_dir=None, device="cpu", **kwargs):
         super().__init__(env, train_cfg, log_dir, device, **kwargs)
+        if train_cfg.get("experiment_name") == "microduck_terrain_walk_v15":
+            # Verify the live PPO setting, since the logged MSE is unweighted.
+            live = self.alg.symmetry
+            if (not live or not live["use_mirror_loss"] or live["use_data_augmentation"]
+                    or live["mirror_loss_coeff"] != 4.0):
+                raise ValueError("Terrain v15 requires only the 4.0 mirror loss")
+            print(f"[terrain-v15] mirror_loss_coeff={live['mirror_loss_coeff']}", flush=True)
         # resolve_symmetry_config injects _env into train_cfg["algorithm"]["symmetry_cfg"]
         # in-place, sharing the same dict object with self.alg.symmetry.  Replace the
         # train_cfg reference with a copy that omits _env so dump_yaml can serialize the
@@ -77,6 +84,7 @@ from .microduck_terrain_env_cfg import (
     MicroduckTerrainV12RlCfg,
     MicroduckTerrainV13RlCfg,
     MicroduckTerrainV14RlCfg,
+    MicroduckTerrainV15RlCfg,
     make_microduck_terrain_env_cfg,
     make_microduck_terrain_v2_env_cfg,
     make_microduck_terrain_v3_env_cfg,
@@ -351,6 +359,14 @@ register_mjlab_task(
     env_cfg=make_microduck_terrain_v14_env_cfg(),
     play_env_cfg=make_microduck_terrain_v14_env_cfg(play=True),
     rl_cfg=MicroduckTerrainV14RlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-Velocity-Sym-Rough-V15-MicroDuck",
+    env_cfg=make_microduck_terrain_v14_env_cfg(),
+    play_env_cfg=make_microduck_terrain_v14_env_cfg(play=True),
+    rl_cfg=MicroduckTerrainV15RlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
@@ -889,6 +905,7 @@ _BACKLASH_TASKS = (
     ("Mjlab-Velocity-Sym-Rough-V12-Backlash-MicroDuck", make_microduck_terrain_v12_env_cfg, {}, MicroduckTerrainV12RlCfg, _BL_GROUNDCONTACT),
     ("Mjlab-Velocity-Sym-Rough-V13-Backlash-MicroDuck", make_microduck_terrain_v13_env_cfg, {}, MicroduckTerrainV13RlCfg, _BL_GROUNDCONTACT),
     ("Mjlab-Velocity-Sym-Rough-V14-Backlash-MicroDuck", make_microduck_terrain_v14_env_cfg, {}, MicroduckTerrainV14RlCfg, _BL_GROUNDCONTACT),
+    ("Mjlab-Velocity-Sym-Rough-V15-Backlash-MicroDuck", make_microduck_terrain_v14_env_cfg, {}, MicroduckTerrainV15RlCfg, _BL_GROUNDCONTACT),
     ("Mjlab-VelStand-Flat-Backlash-MicroDuck", make_microduck_velstand_env_cfg, {}, MicroduckVelStandRlCfg, _BL_ALLCOLLISIONS),
     ("Mjlab-VelStand-Rough-Backlash-MicroDuck", make_microduck_velstand_env_cfg, {"rough": True}, MicroduckVelStandRlCfg, _BL_ALLCOLLISIONS),
     ("Mjlab-StandUp-Flat-Backlash-MicroDuck", make_microduck_standup_env_cfg, {}, MicroduckStandUpRlCfg, _BL_GROUNDCONTACT),
