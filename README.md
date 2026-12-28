@@ -224,6 +224,16 @@ The runner still uses heading-dependent weights. Compare stops from
 matched states before the first forward command, since walking now
 changes the state at the start of the run.
 
+### Simulation-only motion requests
+
+The offline companion experiments use [TaskGate](src/mjlab_microduck/brain_gate.py)
+to check a paired task, observations and a proposed velocity before each 20 ms
+control tick. Feed measured support and body motion into its `SkillGate`.
+The simulator owns the session, clock, region, calibrated speed limits and
+clearance decision. A new connection needs a new session identifier.
+This module has no hardware connection and does not replace the body policy.
+Run `python -m pytest -q tests/test_brain_gate.py` in the pinned Colab CPU environment.
+
 ### Backlash variants
 
 Every main task has a **Backlash** twin that trains on a model with ±1° of gear
