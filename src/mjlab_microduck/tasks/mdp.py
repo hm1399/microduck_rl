@@ -6857,6 +6857,11 @@ def straight_run_progress(env: ManagerBasedRlEnv, width_deg: float = 18.) -> tor
     return torch.where(good, (aligned * forward * tracking).nan_to_num(), 0.)
 
 
+def _straight_forward_command(term) -> torch.Tensor:
+    x, y, yaw = term.command.unbind(-1)
+    return term.is_forward_env & (x >= .25) & (y.abs() < 1e-4) & (yaw.abs() < 1e-4)
+
+
 def straight_walk_progress(env: ManagerBasedRlEnv, width_deg: float = 12.) -> torch.Tensor:
     """Credit forward movement along the resampled heading only for straight forward walking."""
     if not 0. < width_deg <= 90.:
@@ -6873,13 +6878,7 @@ def straight_walk_progress(env: ManagerBasedRlEnv, width_deg: float = 12.) -> to
     tracking = torch.exp(-((along - target) / 0.18).square())
     height = data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
     upright = (height > 0.09) & (-data.projected_gravity_b[:, 2] > math.cos(math.radians(25)))
-    straight_fwd = (
-        term.is_forward_env
-        & (cmd[:, 0] >= 0.25)
-        & (cmd[:, 1].abs() < 1e-4)
-        & (cmd[:, 2].abs() < 1e-4)
-    )
-    good = straight_fwd & upright & (along > 0.08)
+    good = _straight_forward_command(term) & upright & (along > 0.08)
     return torch.where(good, (aligned * forward * tracking).nan_to_num(), 0.)
 
 
@@ -6891,6 +6890,28 @@ def _pure_lateral_command(term) -> torch.Tensor:
             & ~term.is_heading_env & ~term.is_world_env)
 
 
+def _recent_yaw_cost(env, term, width_deg: float, active: torch.Tensor) -> torch.Tensor:
+    if not 0. < width_deg <= 90.:
+        raise ValueError("Invalid yaw width")
+    delta = env.scene[_DEFAULT_ASSET_CFG.name].data.heading_w - term.recent_heading
+    # Chord distance is periodic and avoids cancellation for small angles.
+    ratio = torch.sin(.5 * delta) / math.sin(.5 * math.radians(width_deg))
+    cost = -torch.expm1(-ratio.square())
+    return torch.where(active, cost.nan_to_num(nan=1.), 0.)
+
+
+def forward_yaw_drift(env: ManagerBasedRlEnv, width_deg: float = 18.) -> torch.Tensor:
+    """Charge net turning from command onset, then over a rolling second.
+
+    Only for dedicated body-frame forward draws. Keep the cost independent
+    of measured speed so a slow first step cannot turn off the signal.
+    """
+    term = env.command_manager.get_term("twist")
+    active = (_straight_forward_command(term) & ~term.is_standing_env
+              & ~term.is_heading_env & ~term.is_world_env)
+    return _recent_yaw_cost(env, term, width_deg, active)
+
+
 def lateral_yaw_drift(env: ManagerBasedRlEnv, width_deg: float = 24.) -> torch.Tensor:
     """Bounded cost of net turning over the last second of a side command.
 
@@ -6898,14 +6919,8 @@ def lateral_yaw_drift(env: ManagerBasedRlEnv, width_deg: float = 24.) -> torch.T
     resampling. Its clipped history covers only this command, even after falls.
     Keep charging during slow or unsupported steps so turning cannot switch it off.
     """
-    if not 0. < width_deg <= 90.:
-        raise ValueError("Invalid lateral yaw width")
     term = env.command_manager.get_term("twist")
-    delta = env.scene[_DEFAULT_ASSET_CFG.name].data.heading_w - term.recent_heading
-    # Chord distance is periodic and avoids cancellation for small angles.
-    ratio = torch.sin(.5 * delta) / math.sin(.5 * math.radians(width_deg))
-    cost = -torch.expm1(-ratio.square())
-    return torch.where(_pure_lateral_command(term), cost.nan_to_num(nan=1.), 0.)
+    return _recent_yaw_cost(env, term, width_deg, _pure_lateral_command(term))
 
 
 def lateral_walk_progress(

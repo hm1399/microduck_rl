@@ -465,3 +465,19 @@ MicroduckTerrainV14RlCfg.experiment_name = MicroduckTerrainV14RlCfg.run_name = "
 MicroduckTerrainV15RlCfg = deepcopy(MicroduckTerrainV14RlCfg)
 MicroduckTerrainV15RlCfg.experiment_name = MicroduckTerrainV15RlCfg.run_name = "microduck_terrain_walk_v15"
 MicroduckTerrainV15RlCfg.algorithm.symmetry_cfg["mirror_loss_coeff"] = 4.0
+
+
+def make_microduck_terrain_v16_env_cfg(play: bool = False):
+    """Use v15 training and add a bounded yaw cost on pure forward draws."""
+    cfg = make_microduck_terrain_v14_env_cfg(play=play)
+    if not play:
+        cfg.rewards["forward_yaw_drift"] = RewardTermCfg(
+            func=mdp.forward_yaw_drift,
+            weight=-.5,
+            params={"width_deg": 18.},
+        )
+    return cfg
+
+
+MicroduckTerrainV16RlCfg = deepcopy(MicroduckTerrainV15RlCfg)
+MicroduckTerrainV16RlCfg.experiment_name = MicroduckTerrainV16RlCfg.run_name = "microduck_terrain_walk_v16"
