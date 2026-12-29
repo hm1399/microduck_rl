@@ -9,7 +9,7 @@ import torch
 
 from mjlab_microduck.avoidance import DIM, SIGNATURE, WEIGHTS
 from mjlab_microduck.avoidance.environment import (
-    next_distance, opening_compatible, select_layout, terms, valid_proposal,
+    next_distance, opening_compatible, proposal_costs, select_layout, terms, valid_proposal,
 )
 from mjlab_microduck.avoidance.policy import Avoidance, fingerprint
 from mjlab_microduck.avoidance.ppo import Curriculum, PPO, STEPS, read_checkpoint, returns, seed_all
@@ -21,7 +21,7 @@ from mjlab_microduck.sim.tof import Tof
 def test_signature_and_immutable_lower():
     assert DIM == 982 and SIGNATURE["limits"] == [.20, .12, .30]
     assert len(SIGNATURE["frozen"]) == 3
-    assert SIGNATURE["proposal"] == "opening-offset-v2"
+    assert SIGNATURE["proposal"] == "opening-offset-v3"
     assert SIGNATURE["features"][-6:] == ["requested_forward_m_s:1", "measured_opening_rad:1",
             "first_launch:1", "gyro_yaw_rad:1", "drive_ticks:1", "rest_ticks:1"]
     assert SIGNATURE["output"] == ["vx_m_s", "vy_m_s", "yaw_rad_s"]
@@ -115,8 +115,102 @@ def test_extremes_finite_log_prob_of_real_sample_and_deterministic_output():
     dist = torch.distributions.Categorical(logits=logits)
     ids = dist.sample()
     assert torch.allclose(dist.log_prob(ids), logits.log_softmax(-1).gather(1, ids[:, None])[:, 0])
-    assert torch.equal(net(x), net.proposal(x, logits.argmax(1)))
+    assert torch.equal(net(x), net(x.clone()))
     assert (net(x).abs() <= torch.tensor(SIGNATURE["limits"])).all()
+
+
+def test_actual_command_probability_and_immediate_stop():
+    net = Avoidance().eval()
+    x = torch.zeros(6, DIM)
+    x[:, -6], x[:, -5] = .2, -.71
+    x[1:, -2] = 14.
+    x[1:4, -3] = torch.tensor([-.615, -.71, -.54])
+    x[4, -6] = 0.
+    x[5, 17] = float("nan")
+    # During launch all three go labels are identical. At -.615 two vote
+    # for a straight path and one for a turn. They must then compete separately.
+    with torch.no_grad():
+        net.actor.weight.zero_()
+        net.actor.bias.copy_(torch.tensor([.4, .18, .17, .25]).log())
+        cmd = net(x)
+        assert torch.equal(cmd[0], torch.tensor([.20, -.12, 0.]))
+        assert not cmd[1].any()
+        assert torch.equal(cmd[2], torch.tensor([.16, 0., 0.]))
+        assert torch.equal(cmd[3], torch.tensor([.20, 0., -.30]))
+        assert not cmd[4:].any()
+        net.actor.bias.copy_(torch.tensor([.6, .15, .15, .1]).log())
+        assert not net(x[:5]).any()
+        assert not net.proposal(x, torch.zeros(6, dtype=torch.long)).any()
+
+
+@pytest.mark.parametrize("side", [-1., 1.])
+def test_bend_limit_uses_signed_gyro_and_verified_launch(side):
+    net = Avoidance()
+    x = torch.zeros(6, DIM)
+    x[:, -6], x[:, -5] = .2, side*.71
+    x[:, -3] = side * torch.tensor([.549, .55, .7, -.65, .6, .7])
+    x[:, -2] = torch.tensor([14, 14, 14, 14, 13, 14])
+    x[-1, -5] = 0.
+    cmd = net.proposal(x, torch.ones(6, dtype=torch.long))
+    assert torch.equal(cmd[:, 0], torch.tensor([.2, .16, .16, .2, .2, .2]))
+    assert opening_compatible(x[:, -5], x[:, -3], x[:, -2], cmd).all()
+    cmd[:, 0] = .20
+    valid = opening_compatible(x[:, -5], x[:, -3], x[:, -2], cmd)
+    assert valid.tolist() == [True, False, False, True, True, True]
+
+
+def test_command_wait_does_not_penalize_either_choice_or_hide_a_real_block():
+    # Hold and go while waiting, blocked go, permitted stop and go, sealed stop,
+    # unsteady stop and attempted restart before settling.
+    proposed = torch.zeros(8, 3)
+    proposed[[1, 2, 4, 7], 0] = .20
+    ids = torch.arange(8)
+    veto = (ids == 1) | (ids == 2) | (ids == 7)
+    allowed = (ids == 3) | (ids == 4) | (ids == 5)
+    rejected, refused = proposal_costs(proposed, veto, allowed, ids < 2, ids == 5)
+    assert veto.nonzero().flatten().tolist() == [1, 2, 7]
+    assert rejected.nonzero().flatten().tolist() == [2, 7]
+    assert refused.nonzero().flatten().tolist() == [3]
+
+
+def test_failure_trace_preserves_unsafe_input_before_reset(tmp_path, monkeypatch):
+    from mjlab_microduck.avoidance import train
+    ids = torch.arange(160)
+    inputs = torch.zeros(160, DIM)
+    inputs[:, -6] = .2
+    inputs[3, 2] = 9.
+    bad = (ids == 3) | (ids == 100)
+    flags = torch.zeros(160, 6, dtype=torch.bool)
+    flags[:, 4] = bad
+    measured = torch.zeros(160, 8)
+    measured[3] = torch.tensor([39, 60, .0841, .08368, 2, 1, 0, .7])
+    def step(cmd, *, audit):
+        assert audit
+        return torch.zeros_like(inputs), None, torch.ones_like(bad), dict(
+            complete=~bad, danger=bad, fault=~(ids >= 0), risks=flags,
+            braking=measured, executed=cmd, rejected=torch.zeros_like(bad),
+            distance=ids.float(), cleared=ids.float())
+    e = SimpleNamespace(indices=ids, body=SimpleNamespace(late=ids % 2 == 1),
+                        reset=lambda *a, **kw: None, step=step)
+    agent = SimpleNamespace(device="cpu", actor=Avoidance(), curriculum=Curriculum(),
+                            config={"count": 512}, body_id="frozen")
+    monkeypatch.setattr(train, "prepare", lambda _: inputs)
+    path = tmp_path / "avoidance_failure.bin"
+    with pytest.raises(ValueError, match="Unsafe deterministic"):
+        train.check_course(agent, 100, 42, e, failure_path=path)
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    assert state["update"] == 100 and state["seed"] == 100142
+    assert "optimizer" not in state and not list(tmp_path.glob("model_*.pt"))
+    row, = state["records"]
+    assert torch.equal(row["observation"], inputs[3])
+    assert row["event"]["row"] == 3 and row["event"]["causes"] == ["braking"]
+    assert row["trace"].shape == (1, len(state["columns"]))
+    assert row["event"]["at_failure"]["travel_m"] > row["event"]["at_failure"]["limit_m"]
+    replay = Avoidance()
+    replay.load_state_dict(state["actor"])
+    assert fingerprint(replay) == fingerprint(agent.actor)
+    with pytest.raises(ValueError, match="diagnostic"):
+        read_checkpoint(path)
 
 
 def test_pose_projection_and_clocked_crossing():

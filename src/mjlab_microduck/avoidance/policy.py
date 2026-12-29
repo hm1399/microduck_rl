@@ -11,7 +11,7 @@ import torch
 from torch import nn
 
 from mjlab_microduck.skill_contract import check_session
-from . import BODIES, DIM, SHAPE, SIGNATURE
+from . import BODIES, DIM, SHAPE, SIGNATURE, in_bend
 
 
 def fingerprint(module):
@@ -138,7 +138,8 @@ class Avoidance(nn.Module):
         steering = torch.where(route != 0., arc, straight)
         start = x[:, -2] < 14
         side = torch.where(route < 0., -.12, .12)
-        proposal = torch.stack((torch.full_like(yaw, .20), torch.where(start, side, 0.),
+        speed = torch.where(in_bend(route, yaw, x[:, -2]), SIGNATURE["bend_speed_m_s"], .20)
+        proposal = torch.stack((speed, torch.where(start, side, 0.),
                                 torch.where(start, 0., steering)), -1)
         # An all-zero request is never converted into a movement or a lateral start.
         enabled = (x[:, -6] > 0.) & (action != 0) & torch.isfinite(x).all(-1)
@@ -146,4 +147,12 @@ class Avoidance(nn.Module):
 
     def forward(self, x):
         logits, _ = self.evaluate(x)
-        return self.proposal(x, logits.argmax(-1))
+        # Several labels can request exactly the same velocity, especially at launch.
+        # PPO still samples a raw label and stores its own log probability.
+        choices = torch.stack([self.proposal(x, torch.full_like(logits[:, 0], k, dtype=torch.long))
+                               for k in range(len(SIGNATURE["actions"]))], dim=1)
+        identical = (choices[:, :, None] == choices[:, None, :]).all(-1)
+        mass = (identical * logits.softmax(-1)[:, None, :]).sum(-1)
+        # Index zero is stop, so a tie cannot turn a stop into motion.
+        selected = mass.argmax(dim=1, keepdim=True)
+        return choices.gather(1, selected[:, :, None].expand(-1, 1, 3)).squeeze(1)

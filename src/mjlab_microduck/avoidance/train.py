@@ -11,7 +11,7 @@ import time
 
 import torch
 
-from . import DIM, EXPERIMENT, TASK
+from . import DIM, EXPERIMENT, SIGNATURE, TASK
 from .environment import Course, PREPARE, WEIGHTS
 from .policy import bodies, fingerprint
 from .ppo import PPO, RECIPE, STEPS, require, seed_all
@@ -27,8 +27,31 @@ def prepare(env):
     return x
 
 
+TRACE_COLUMNS = ("held_ticks", "limit_ticks", "travel_m", "limit_m", "rest_ticks",
+                 "arrived_before", "waiting", "yaw", "vx", "vy", "turn",
+                 "sent_vx", "sent_vy", "sent_turn", "distance", "min_clearance", "rejected")
+
+
+def save_failure(path, agent, count, seed, events, inputs, history):
+    """Forensics only. No optimizer, RNG resume state or checkpoint-compatible filename."""
+    records = []
+    trace = torch.stack(history)
+    for event in events:
+        i, t = event["row"], event["tick"]
+        records.append(dict(event=event, observation=inputs[i].cpu().clone(),
+                            trace=trace[:t+1, i].cpu().clone()))
+    data = dict(kind="avoidance-development-failure", update=count, seed=seed,
+                config=agent.config, signature=SIGNATURE, lower=agent.body_id,
+                actor=agent.actor.state_dict(), columns=TRACE_COLUMNS, records=records)
+    pending = path.with_suffix(".pending")
+    path.parent.mkdir(exist_ok=True, parents=True)
+    with pending.open("xb") as stream:
+        torch.save(data, stream)
+    pending.replace(path)
+
+
 @torch.no_grad()
-def check_course(agent, count, seed, check_env):
+def check_course(agent, count, seed, check_env, *, failure_path=None):
     """Independent deterministic curriculum probe, exactly ten per profile and layout."""
     width = RECIPE["stages"][agent.curriculum.stage]
     device = agent.device
@@ -45,10 +68,20 @@ def check_course(agent, count, seed, check_env):
         unsafe = torch.zeros_like(active)
         first = torch.full_like(e.indices, -1)
         causes = torch.zeros((len(active), 6), device=device, dtype=torch.bool)
+        history = []
+        options = {} if failure_path is None else {"audit": True}
+        if failure_path is not None:
+            first_input = torch.zeros_like(obs)
         for tick in range(1601):
-            obs, _, ending, s = e.step(agent.actor(obs))
+            proposal = agent.actor(obs)
+            previous = obs
+            obs, _, ending, s = e.step(proposal, **options)
             successes |= active & s["complete"]
             hit = active & (s["danger"] | s["fault"])
+            if failure_path is not None:
+                first_input = torch.where((hit & ~unsafe)[:, None], previous, first_input)
+                history.append(torch.cat((s["braking"], proposal, s["executed"], s["distance"][:, None],
+                                          s["cleared"][:, None], s["rejected"][:, None]), dim=1))
             first[hit & ~unsafe] = tick
             causes |= active[:, None] & s["risks"]
             unsafe |= hit
@@ -61,11 +94,21 @@ def check_course(agent, count, seed, check_env):
               f"groups={scores} unsafe={int(unsafe.sum())}", flush=True)
         if unsafe.any():
             names = ("body", "boundary", "clearance", "reset", "braking", "fault")
+            events = []
             for i in unsafe.nonzero().flatten().tolist():
                 reasons = [k for k, hit in zip(names, causes[i].tolist(), strict=True) if hit]
                 event = dict(update=count, row=i, layout=int(layout[i]), latency=bool(e.body.late[i]),
                              tick=int(first[i]), causes=reasons)
+                if history:
+                    values = history[event["tick"]][i].tolist()
+                    event["at_failure"] = dict(zip(TRACE_COLUMNS, values, strict=True))
+                events.append(event)
                 print("[avoidance] unsafe", json.dumps(event), flush=True)
+            if failure_path is not None:
+                try:
+                    save_failure(failure_path, agent, count, seed+100000+count, events, first_input, history)
+                except (OSError, RuntimeError) as exc:
+                    print(f"[avoidance] diagnostic write failed: {type(exc).__name__}", flush=True)
         agent.curriculum.record(count, scores, bool(unsafe.any()))
         return check_env
 
@@ -82,6 +125,8 @@ def report(agent, data, loss, seconds, total, mean_dt):
                  control=STEPS, course=asdict(agent.curriculum), ppo=loss, n=int(done.sum()),
                  completed=int(data["complete"].sum()), danger=int(data["danger"].sum()),
                  blocked=int(data["rejected"].sum()), timed_out=int(data["timed_out"].sum()),
+                 protocol_wait=int(data["pending"].sum()),
+                 protocol_veto=int((data["pending"] & data["rejected"]).sum()),
                  faults=int(data["fault"].sum()), advanced_m=scalar(data["distance"][-1]),
                  max_actual=float(data["executed"].abs().max()),
                  nonzero=int(data["executed"][:, :, 0].gt(0.).sum()),
@@ -149,6 +194,7 @@ def train(args, segment):
     print("[avoidance] prepared", args.count, "stable bodies in", round(time.monotonic()-start, 2),
           "s", flush=True)
     began = last_save = time.monotonic()
+    diagnostic = (Path(segment["receipt"]).parent if segment else folder) / "avoidance_failure.bin"
     dev = None
     for index in range(first, total):
         tick = time.monotonic()
@@ -159,7 +205,7 @@ def train(args, segment):
         loss = agent.update(data)
         require(agent.next == index+1, "Iteration discontinuity")
         if agent.next % RECIPE["check"] == 0:
-            dev = check_course(agent, agent.next, args.seed, dev)
+            dev = check_course(agent, agent.next, args.seed, dev, failure_path=diagnostic)
             env.stages = agent.curriculum.stage
         if index == first or agent.next % 100 == 0 or agent.next == total:
             require(fingerprint(frozen) == agent.body_id and fingerprint(agent.actor) != agent.initial,

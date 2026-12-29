@@ -17,14 +17,25 @@ outputs are absolute speed proposals in m/s, m/s and rad/s. They require the
 clearance, command-age and cancellation checks. Keep this model out of the
 61-input joint policy loader and hardware publisher.
 
-The second A1 run uses `opening-offset-v2`. A three-frame range vote supplies a
+The third A1 run uses `opening-offset-v3`. A three-frame range vote supplies a
 remembered opening angle. Two formerly unused command channels now hold that
 angle and the first-launch flag. The forward request remains at input index
 976. The four actions select an immediate stop or a calibrated approach with
 zero, −0.03 or +0.03 rad adjustment to the turn magnitude. The release gate
 checks turn compatibility separately. An empty corridor uses the calibrated
-gyro correction. Load only checkpoints and exports with the matching signature.
-Use a new tag and a new optimizer when moving from the initial A1 version.
+gyro correction. After 14 consecutive drive ticks and at least 0.55 rad of
+measured rotation towards the opening, forward speed is limited to 0.16 m/s.
+Both the proposal and the independent gate enforce this limit.
+
+PPO samples one of four labels and uses its own log probability. Deterministic
+inference adds probabilities only for labels that currently give identical
+three-axis commands. Stop wins a tie. Cancellation still zeroes all axes.
+Each rollout records both permission and mandatory waits. When a clear,
+stable body is waiting for its confirmation frames or next fresh command,
+motion remains blocked and logged. Neither waiting nor asking to move then
+incurs a choice penalty. Requests into an obstacle still incur a penalty.
+Use a fresh upper policy, optimizer and run tag for this version. The earlier
+A1 runs are only suitable for diagnosis with their matching code.
 
 The workspace launcher verifies and stages three private, normalized exports
 under `build/avoidance-bodies/<name>/policy.onnx`. It starts the upper actor,
@@ -43,6 +54,13 @@ See [the observation and body contract](src/mjlab_microduck/avoidance/__init__.p
 [upper-policy tests](tests/test_avoidance.py). A continuation restores the saved
 optimizer, normalization, training step, curriculum and Torch random stream.
 Simulation starts again from a verified standing pose, so later trajectories may differ.
+
+An unsafe development check still terminates the run before publishing that
+update as a checkpoint. The trainer tries to save `avoidance_failure.bin` next
+to the segment receipt (in the run directory for a standalone job). This
+diagnostic has the upper policy, the failing input and per-tick commands and
+braking measurements. It has no optimizer, cannot resume training and cannot
+be exported. Use the private segmented launcher to retain it on a failed run.
 
 <!-- HERO VIDEO — real robot montage: walking, standup, roulade, roller skating.
      Keep it short (~30 s) and real-robot-first: this is the "why should I care" shot. -->

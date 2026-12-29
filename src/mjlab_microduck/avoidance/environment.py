@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import torch
 
-from . import DIM, SHAPE, SIGNATURE, WEIGHTS
+from . import DIM, SHAPE, SIGNATURE, WEIGHTS, in_bend
 from .body import Body
 from .sensors import HALF, MAX_AGE, cast, channels, panels, project, ray_grid, visibility, vote
 
@@ -36,6 +36,11 @@ def valid_proposal(proposal):
     return torch.isfinite(proposal).all(dim=1) & (stopped | moving)
 
 
+def proposal_costs(proposal, veto, allowed, pending, sealed):
+    """Keep every veto in the audit. Score only decisions the actor can influence."""
+    return veto & ~pending, (proposal[:, 0] == 0) & allowed & ~sealed
+
+
 def opening_compatible(route, yaw, drive, proposal):
     """Check the proposed turn against the measured corridor, before releasing motion."""
     error = route - yaw
@@ -45,7 +50,8 @@ def opening_compatible(route, yaw, drive, proposal):
     straight_ok = (error.abs() <= .095 + offset + 1e-6) & (turn == 0.)
     arc_ok = ((error.abs() >= .095 - offset - 1e-6) & (turn * error > 0.)
               & ((turn.abs() - .30).abs() <= 1e-6))
-    return (route == 0.) | (drive < 14) | (proposal[:, 0] == 0.) | straight_ok | arc_ok
+    speed_ok = ~in_bend(route, yaw, drive) | (proposal[:, 0] <= SIGNATURE["bend_speed_m_s"])
+    return speed_ok & ((route == 0.) | (drive < 14) | (proposal[:, 0] == 0.) | straight_ok | arc_ok)
 
 
 def select_layout(stage, draw):
@@ -202,8 +208,12 @@ class Course:
         scan = self.waiting & (self.watch != 0.) & ((self.body.rest >= 10) | (self.look != 0.))
         target = (.245*self.watch-self.body.yaw).clamp(-.70, .70)
         self.look.copy_(torch.where(scan & ready, self.look+(target-self.look).clamp(-.035, .035), 0.))
-        allowed = (ready & clear & fresh & ~release & ~self.waiting
-                   & (self.walked | (self.body.rest >= 10)) & self.request[:, 0].gt(0.))
+        eligible = (ready & clear & (self.walked | (self.body.rest >= 10))
+                    & self.request[:, 0].gt(0.))
+        allowed = eligible & fresh & ~release & ~self.waiting
+        # A clear, settled duck must still wait for three frames and a fresh
+        # command. In this interval neither proposal can change the outcome.
+        pending = eligible & ~allowed
         # A clear arc does not imply that driving straight through the panel is safe.
         mismatch = allowed & ~opening_compatible(self.route, self.body.yaw, self.drive, proposed)
         self.fault |= mismatch
@@ -218,13 +228,13 @@ class Course:
         self.resumed |= self.gave_way & cmd[:, 0].gt(0.)
         self.blocked.copy_(torch.where(blocked & ~self.moved & (self.body.rest >= 10),
                                        self.blocked+1, 0))
-        return cmd, blocked, ready
+        return cmd, blocked, ready, allowed & ~mismatch, pending
 
 
-    def step(self, proposal, *, auto_reset=True):
+    def step(self, proposal, *, auto_reset=True, audit=False):
         if proposal.shape != (self.n, 3) or not torch.isfinite(proposal).all():
             raise FloatingPointError("Invalid absolute velocity proposal")
-        tw, blocked, ready = self.gate(proposal)
+        tw, blocked, ready, allowed, pending = self.gate(proposal)
         moving = tw[:, 0] > 0.
         stop = self.walked & ~moving
         self.held.copy_(torch.where(stop, 1, torch.where(self.held > 0, self.held+1, 0)))
@@ -254,6 +264,10 @@ class Course:
         tlim = torch.where(planned_left, 60, torch.where(planned_right, 62, 74))
         dlim = torch.where(planned_left, .0836793411, torch.where(planned_right, .0846621541, .0882201681))
         over = (self.held > 0) & ((self.held > tlim) | (self.stop_dist > dlim))
+        if audit:
+            # Keep the pre-reset counters, including the tick that first reached rest.
+            braking = torch.stack((self.held, tlim, self.stop_dist, dlim, self.body.rest,
+                                   self.arrived, self.waiting, self.body.yaw), dim=1)
         self.held[self.body.rest >= 10] = 0
         risks = torch.stack((impact, self.outside, self.closest <= .05, self.invalid, over,
                              self.fault), dim=1)
@@ -281,19 +295,22 @@ class Course:
                     (~gap | self.passed) & (~crossing | (self.gave_way & self.resumed)))
         done = danger | timeout | final
         veto = (proposal[:, 0] > 0) & ~moving & ready
-        refused = (proposal[:, 0] == 0) & ready & ~blocked & ~self.waiting & ~sealed
+        rejected, refused = proposal_costs(proposal, veto, allowed, pending, sealed)
         delta = (tw-self.previous).abs().sum(1)
         raw = terms(progress=progress, passage=through, finish=complete & ~sealed,
-                    stop=complete & sealed, margin=self.closest, rejected=veto,
+                    stop=complete & sealed, margin=self.closest, rejected=rejected,
                     change=delta, danger=danger, timeout=timeout, refused=refused)
         reward = raw @ self.weights
         self.previous.copy_(tw)
-        stats = dict(executed=tw, visible=ready, waiting=self.waiting.clone(),
+        stats = dict(executed=tw, visible=ready, waiting=self.waiting.clone(), pending=pending,
+                     allowed=allowed,
                      rejected=veto, danger=danger, complete=complete, timed_out=timeout,
                      fault=self.fault.clone(), risks=risks, layout=self.layout.clone(), length=self.tick.clone(),
                      cleared=self.minimum.clone(), support=support, raw=raw,
                      distance=self.body.d.qpos[:, 0]-self.start, travel=self.travel,
                      physical=self.body.last_obs, profile=self.body.late)
+        if audit:
+            stats["braking"] = braking
         if auto_reset and done.any():
             self.reset(done.nonzero().flatten())
         return self.observe(), reward, done, stats

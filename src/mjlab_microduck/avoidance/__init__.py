@@ -17,6 +17,12 @@ DIM = 3 * 5 * 64 + sum(int(term.split(":")[1]) for term in FEATURES)
 SIGNATURE = dict(task=TASK, channels=["distance_m", "valid", "empty", "vertical", "lateral"],
                  layout="history,channels,rows,columns", frames=3, features=list(FEATURES),
                  observation=DIM, output=["vx_m_s", "vy_m_s", "yaw_rad_s"],
-                 limits=[.2, .12, .3], frequency=50, substeps=4, proposal="opening-offset-v2",
+                 limits=[.2, .12, .3], frequency=50, substeps=4, proposal="opening-offset-v3",
                  actions=["stop", "center", "inner", "outer"], adjustment_rad=.03,
-                 safety="C2-flat-panels-v2", frozen=BODIES)
+                 selection="sum-identical-twists", bend_yaw_rad=.55, bend_speed_m_s=.16,
+                 safety="C2-flat-panels-v3", frozen=BODIES)
+
+
+def in_bend(route, yaw, drive):
+    """Use signed gyro progress, never proximity to the hidden exit."""
+    return (drive >= 14) & (route.sign()*yaw >= SIGNATURE["bend_yaw_rad"])

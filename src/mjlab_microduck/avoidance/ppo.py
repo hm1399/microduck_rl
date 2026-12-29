@@ -16,8 +16,8 @@ from .policy import Avoidance, fingerprint
 
 STEPS = 24
 RECIPE = dict(steps=STEPS, gamma=.995, gae=.95, clip=.2, entropy=.005,
-              epochs=4, minibatches=4, lr=.0003, losses=WEIGHTS, version=2,
-              stages=[1, 3, 6, 8], check=100, consecutive=2)
+              epochs=4, minibatches=4, lr=.0003, losses=WEIGHTS, version=3,
+              stages=[1, 3, 6, 8], check=100, consecutive=2, neutral_protocol_wait=True)
 
 
 def require(ok, message):
@@ -140,7 +140,8 @@ class PPO:
         # Keep the entire last rollout's action/command trace, and real inputs for export checks.
         trace = {k: v.cpu() for k, v in data.items() if k in (
             "action", "log_prob", "proposal", "executed", "distance", "travel", "rejected",
-            "danger", "done", "layout", "reward", "raw", "length", "profile", "support")}
+            "danger", "done", "layout", "reward", "raw", "length", "profile", "support",
+            "pending", "allowed")}
         obs = data["obs"].flatten(0, 1)
         take = torch.linspace(0, len(obs)-1, 128, device=obs.device).long()
         state = dict(iter=self.next-1, common_step_counter=self.next*STEPS, config=self.config,
@@ -174,6 +175,7 @@ class PPO:
 def read_checkpoint(path, config=None, expected=None):
     path = Path(path)
     state = torch.load(path, map_location="cpu", weights_only=True)
+    require("kind" not in state, "A diagnostic is not a training checkpoint")
     i = state["iter"]
     require(isinstance(i, int) and i >= 0 and path.name == f"model_{i}.pt"
             and (expected is None or expected == i), "Bad checkpoint iteration")
