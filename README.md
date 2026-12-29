@@ -9,6 +9,32 @@ a ~800 g, ~25 cm tall bipedal robot — built on
 Policies are trained here at 50 Hz, exported to ONNX, and deployed on the real
 robot by the runtime in [pollen-robotics/microduck](https://github.com/pollen-robotics/microduck).
 
+### Local avoidance in simulation
+
+`Mjlab-Avoidance-A1-Flat-MicroDuck` has a dedicated Colab entry point. It runs a
+982-input upper policy at 50 Hz on the calibrated flat, tall-panel fixture. Its three
+outputs are absolute speed proposals in m/s, m/s and rad/s. They require the
+clearance, command-age and cancellation checks. Keep this model out of the
+61-input joint policy loader and hardware publisher.
+
+The workspace launcher verifies and stages three private, normalized exports
+under `build/avoidance-bodies/<name>/policy.onnx`. It starts the upper actor,
+critic and optimizer from scratch. The following commands document the inner
+Colab worker after staging. Use the workspace handoff for backups and release.
+
+```bash
+uv run python -m mjlab_microduck.avoidance.train Mjlab-Avoidance-A1-Flat-MicroDuck \
+  --env.scene.num-envs 64 --agent.max_iterations 5 --agent.seed 42
+uv run scripts/export.py Mjlab-Avoidance-A1-Flat-MicroDuck \
+  --checkpoint-file "$RUN/model_4.pt" --num-envs 1 --onnx-file "$RUN/proposal.onnx"
+```
+
+See [the observation and body contract](src/mjlab_microduck/avoidance/__init__.py),
+[training environment](src/mjlab_microduck/avoidance/environment.py) and
+[upper-policy tests](tests/test_avoidance.py). A continuation restores the saved
+optimizer, normalization, training step, curriculum and Torch random stream.
+Simulation starts again from a verified standing pose, so later trajectories may differ.
+
 <!-- HERO VIDEO — real robot montage: walking, standup, roulade, roller skating.
      Keep it short (~30 s) and real-robot-first: this is the "why should I care" shot. -->
 

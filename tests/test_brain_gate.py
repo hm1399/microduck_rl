@@ -185,3 +185,30 @@ def test_exact_expiry_and_earliest_deadline_win():
     for ttl in (0, 151, 999):
         with pytest.raises(ValueError):
             TaskGate("s", "p", limits=(0., 0., 0.), region="r", command_ms=ttl)
+
+
+def test_navigation_releases_only_after_new_clear_frames_and_new_proposal():
+    g = running()
+    assert step(g).twist == V
+    assert step(g, 20, clear=False, wait_for_clear=True) == Decision("yielding", "obstacle")
+    assert g.action is None and g.propose(replace(CMD, serial=21, issued=30), 30) == "yielding"
+    quietly(g, 1, support=False)
+    assert step(g, 40, depth=Frame(2, 40, True)).twist == ZERO
+    quietly(g, 10)
+    for i in (3, 3, 5, 6):
+        assert step(g, i*20, depth=Frame(i, i*20, True)).reason == "confirming_clearance"
+    assert step(g, 140, depth=Frame(7, 140, True)) == Decision("ready", "cleared")
+    assert g.propose(replace(CMD, serial=21, issued=120), 160) == "command_time"
+    assert g.propose(replace(CMD, serial=22, issued=160), 160) == "accepted"
+    assert step(g, 160, depth=None).twist == V
+
+
+@pytest.mark.parametrize("fault", [{"cancel": True}, {"connected": False},
+                                   {"upright": False}, {"depth": Frame(2, 40, False)}])
+def test_yield_never_revives_faulted_task(fault):
+    g = running()
+    assert step(g, 20, clear=False, wait_for_clear=True).state == "yielding"
+    assert step(g, 40, **fault).twist == ZERO and g.task is None
+    for i in range(3, 8):
+        assert step(g, i*20, depth=Frame(i, i*20, True)).twist == ZERO
+    assert g.propose(replace(CMD, serial=21, issued=160), 160) != "accepted"

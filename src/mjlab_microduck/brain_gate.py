@@ -160,7 +160,7 @@ class TaskGate:
             return "task"
         if self.task.mode not in MOVING:
             return "no_motion"
-        if self.state in ("paused", "settling"):
+        if self.state in ("paused", "settling", "yielding"):
             return self.state
         if packet.serial <= self.last_action:
             return "replay"
@@ -190,7 +190,8 @@ class TaskGate:
         return incoming, "fresh"
 
     def decide(self, now: int, *, depth=None, sight=None, corrected=ZERO,
-               clear=False, connected=True, cancel=False, reached=False, upright=True):
+               clear=False, connected=True, cancel=False, reached=False, upright=True,
+               wait_for_clear=False):
         """Keep task cancellation independent of the arrival of planner messages."""
         if not connected:
             self.stopped = True
@@ -230,9 +231,30 @@ class TaskGate:
         distance, status_depth = self._frame(self.depth, depth, now, self.frame_ms)
         if distance is None or distance.valid is not True or distance.captured < task.issued:
             return self._end("blocked", "range_" + (status_depth if distance is None else "invalid"))
+        previous_depth = self.depth
         self.depth = distance
         if clear is not True:
+            # A controlled navigation stop may preserve the task, never its velocity.
+            # A stale frame, explicit cancel or fault is terminal as before.
+            if wait_for_clear is True and task.mode == "navigate":
+                self.state = "yielding"
+                self.action = None
+                self.good_frames = 0
+                return Decision("yielding", "obstacle")
             return self._end("blocked", "clearance")
+        if self.state == "yielding":
+            if self.skill.rest_ticks < 10:
+                self.good_frames = 0
+            elif status_depth == "fresh":
+                if previous_depth is None or previous_depth.number+1 != distance.number:
+                    self.good_frames = 0
+                self.good_frames += 1
+            if self.good_frames < 3:
+                return Decision("yielding", "confirming_clearance")
+            self.state = "ready"
+            self.good_frames = 0
+            self.issued_after = now
+            return Decision("ready", "cleared")
         if self.state == "paused":
             if status == "fresh" and frame.captured >= self.pause_at:
                 self.good_frames += 1

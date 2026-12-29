@@ -1,0 +1,193 @@
+"""Single Colab experiment. CPU mode is reserved for short preflight and replay tests."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import re
+import time
+
+import torch
+
+from . import DIM, EXPERIMENT, TASK
+from .environment import Course, PREPARE, WEIGHTS
+from .policy import bodies, fingerprint
+from .ppo import PPO, RECIPE, STEPS, require, seed_all
+
+
+@torch.no_grad()
+def prepare(env):
+    x = env.observe()
+    for _ in range(PREPARE):
+        x, _, done, s = env.step(torch.zeros((env.n, 3), device=env.device), auto_reset=False)
+        require(not done.any() and not s["executed"].any(), "Unsafe or moving preparation")
+    require((env.body.rest >= 10).all() and not env.tick.any(), "Invalid start")
+    return x
+
+
+@torch.no_grad()
+def check_course(agent, count, seed, check_env):
+    """Independent deterministic curriculum probe, exactly ten per profile and layout."""
+    width = RECIPE["stages"][agent.curriculum.stage]
+    device = agent.device
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device == "cuda" else []):
+        torch.manual_seed(seed+100000+count)
+        if check_env is None:
+            check_env = Course(160, device, seed+100000+count, agent.lower)
+        e = check_env
+        layout = (e.indices // 20) % width
+        e.reset(e.indices, layouts=layout, clean=True)
+        obs = prepare(e)
+        active = e.indices < width*20
+        successes = torch.zeros_like(active)
+        unsafe = torch.zeros_like(active)
+        for _ in range(1601):
+            obs, _, ending, s = e.step(agent.actor(obs))
+            successes |= active & s["complete"]
+            unsafe |= active & (s["danger"] | s["fault"])
+            active &= ~ending
+            if not active.any():
+                break
+        require(not active.any(), "Missing end of evaluation")
+        scores = successes[:width*20].reshape(width, 10, 2).sum(1).flatten().tolist()
+        print(f"[avoidance] development update={count} stage={agent.curriculum.stage} "
+              f"groups={scores} unsafe={int(unsafe.sum())}", flush=True)
+        agent.curriculum.record(count, scores, bool(unsafe.any()))
+        return check_env
+
+
+def report(agent, data, loss, seconds, total, mean_dt):
+    def scalar(x):
+        return float(x.float().mean())
+
+    done = data["done"]
+    counts = data["raw"].mean((0, 1)).tolist()
+    mean_length = scalar(data["length"][done]) if done.any() else scalar(data["length"][-1])
+    score = scalar(data["reward"].sum(0))
+    stats = dict(update=agent.next, elapsed_s=seconds, obs=DIM, action=3, physics=STEPS*4,
+                 control=STEPS, course=asdict(agent.curriculum), ppo=loss, n=int(done.sum()),
+                 completed=int(data["complete"].sum()), danger=int(data["danger"].sum()),
+                 blocked=int(data["rejected"].sum()), timed_out=int(data["timed_out"].sum()),
+                 faults=int(data["fault"].sum()), advanced_m=scalar(data["distance"][-1]),
+                 max_actual=float(data["executed"].abs().max()),
+                 nonzero=int(data["executed"][:, :, 0].gt(0.).sum()),
+                 terms=dict(zip(WEIGHTS, counts, strict=True)),
+                 scaled={name: weight*val for (name, weight), val in zip(WEIGHTS.items(), counts, strict=True)},
+                 peak_bytes=torch.cuda.max_memory_allocated() if agent.device == "cuda" else 0)
+    print("Learning iteration", f"{agent.next-1}/{total}")
+    print("[avoidance] metrics", json.dumps(stats, allow_nan=False))
+    print(f"Mean reward: {score:.7f}\nMean episode length: {mean_length:.4f}")
+    print("Episode_Termination/nan_state: 0.0000")
+    print("ETA:", round((total-agent.next)*mean_dt), "s", flush=True)
+
+
+def train(args, segment):
+    start = time.monotonic()
+    require(not os.environ.get("MICRODUCK_WARM_START"), "No body warm start for avoidance")
+    previous = segment.get("previous")
+    total = int(segment.get("total", args.iterations))
+    first = 0 if previous is None else int(previous)+1
+    split = int(segment.get("split_after", 0))
+    deadline = float(segment.get("deadline", 1.e20))
+    require(0 < args.iterations <= total and first+args.iterations == total and 0 <= split < total
+            and start < deadline and args.count >= 2 and args.count % 2 == 0,
+            "Invalid training schedule")
+    device = args.device
+    if device == "cpu":
+        require(args.count <= 16 and total <= 5, "CPU is for short controlled tests only")
+        torch.set_num_threads(1)
+    else:
+        require(torch.cuda.is_available(), "Required GPU unavailable")
+        torch.cuda.reset_peak_memory_stats()
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    if segment:
+        require(not Path(segment["receipt"]).exists(), "Old pause receipt")
+    cfg = dict(task=TASK, count=args.count, seed=args.seed, total=total,
+               commit=os.environ.get("SOURCE_COMMIT", "cpu-preflight"))
+    resume = previous is not None
+    require(resume == bool(args.load) and (resume or not args.load_run), "Ambiguous resume")
+    seed_all(args.seed)
+    frozen = bodies(args.models).to(device)
+    agent = PPO(cfg, frozen, device)
+    print(f"[avoidance] task={TASK} device={device} upper={DIM}->3 lower=61->14 "
+          f"frozen={agent.body_id} initialized={agent.initial} max_delta={[f.error for f in frozen]}",
+          flush=True)
+    if resume:
+        require(bool(re.fullmatch(r"[a-zA-Z0-9_-]+", args.load_run)) and args.load == f"model_{previous}.pt",
+                "Wrong previous run")
+        folder = args.output / EXPERIMENT / args.load_run
+        agent.restore(folder / args.load, previous)
+    else:
+        folder = args.output / EXPERIMENT / time.strftime("%Y-%m-%d_%H-%M-%S_"+EXPERIMENT)
+        folder.mkdir(parents=True, exist_ok=False)
+    # Initial and resumed work start from a verified HOME in new simulator state.
+    # Resume reinstates the training RNG after plant creation (mjlab also seeds internally).
+    cpu_state = torch.get_rng_state()
+    gpu_state = torch.cuda.get_rng_state() if device == "cuda" else None
+    env = Course(args.count, device, args.seed, frozen)
+    torch.set_rng_state(cpu_state)
+    if gpu_state is not None:
+        torch.cuda.set_rng_state(gpu_state)
+    env.stages = agent.curriculum.stage
+    env.reset(env.indices)
+    obs = prepare(env)
+    print("[avoidance] prepared", args.count, "stable bodies in", round(time.monotonic()-start, 2),
+          "s", flush=True)
+    began = last_save = time.monotonic()
+    dev = None
+    for index in range(first, total):
+        tick = time.monotonic()
+        obs, data = agent.rollout(env, obs)
+        require(not (data["danger"] & (data["length"] <= 0)).any(), "Invalid reset")
+        if total == 5:
+            require(not (data["danger"].any() or data["fault"].any()), "Smoke safety violation")
+        loss = agent.update(data)
+        require(agent.next == index+1, "Iteration discontinuity")
+        if agent.next % RECIPE["check"] == 0:
+            dev = check_course(agent, agent.next, args.seed, dev)
+            env.stages = agent.curriculum.stage
+        if index == first or agent.next % 100 == 0 or agent.next == total:
+            require(fingerprint(frozen) == agent.body_id and fingerprint(agent.actor) != agent.initial,
+                    "Invalid trainable state")
+        now = time.monotonic()
+        pause = agent.next < total and (now >= deadline or agent.next == split)
+        if index == first or pause or agent.next == total or agent.next % 100 == 0 or now-last_save >= 300:
+            path = folder / f"model_{index}.pt"
+            require(not path.exists(), "Checkpoint would overwrite an existing update")
+            agent.snapshot(path, data)
+            last_save = now
+        report(agent, data, loss, now-tick, total, (now-began)/(agent.next-first))
+        if pause:
+            receipt = Path(segment["receipt"])
+            receipt.parent.mkdir(parents=True, exist_ok=True)
+            with receipt.open("x") as stream:
+                json.dump(dict(step=agent.next, checkpoint=str(path.resolve()),
+                               common_step_counter=agent.next*STEPS, num_steps_per_env=STEPS), stream)
+            print(f"[segment] paused after {agent.next} of {total} updates", flush=True)
+            return
+    print(f"[avoidance] frozen_end={fingerprint(frozen)} steps={total*STEPS}", flush=True)
+
+
+def parse(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("task", choices=(TASK,))
+    p.add_argument("--env.scene.num-envs", dest="count", type=int, required=True)
+    p.add_argument("--agent.max_iterations", dest="iterations", type=int, required=True)
+    p.add_argument("--agent.seed", dest="seed", type=int, required=True)
+    p.add_argument("--agent.logger", choices=("tensorboard",))
+    p.add_argument("--agent.resume", dest="resume", choices=("True",))
+    p.add_argument("--agent.load_run", dest="load_run")
+    p.add_argument("--agent.load_checkpoint", dest="load")
+    p.add_argument("--models", type=Path, default=Path("build/avoidance-bodies"))
+    p.add_argument("--output", type=Path, default=Path("logs/rsl_rl"))
+    p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    a = p.parse_args(argv)
+    require(bool(a.load) == bool(a.load_run) == bool(a.resume), "Invalid resume CLI")
+    return a
+
+
+if __name__ == "__main__":
+    train(parse(), json.loads(os.environ.get("MICRODUCK_TRAINING_SEGMENT", "{}")))

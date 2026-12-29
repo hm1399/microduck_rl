@@ -61,13 +61,19 @@ class Tof:
                     np.sin(elevation),
                 ]
 
-    def frame(self, data: mujoco.MjData) -> tuple[list[int], list[int]]:
+    def frame(self, data: mujoco.MjData, *, standard_noise=None) -> tuple[list[int], list[int]]:
         """One capture: distances in millimetres and a status per zone.
 
         Self-hits are reported, not filtered. A real sensor sees the duck's own beak when the beak is
         in front of it, and a simulator that quietly skipped its own geometry would hide exactly the
         kind of mounting problem this is here to catch.
         """
+        if standard_noise is not None:
+            # A paired trial must use the same draw at (frame, zone), even if
+            # removing a screen changes how many other zones return a hit.
+            standard_noise = np.asarray(standard_noise, dtype=float)
+            if standard_noise.shape != (ZONES,) or not np.isfinite(standard_noise).all():
+                raise ValueError("Expected 64 finite standard normal deviates")
         origin = data.site_xpos[self.site].copy()
         rotation = data.site_xmat[self.site].reshape(3, 3)
         world = rotation @ self.directions.T  # (3, ZONES)
@@ -93,7 +99,8 @@ class Tof:
             # couple of centimetres at the far end. Without it a simulated map is suspiciously
             # crisp, and every filter downstream goes untested.
             sigma = 0.003 + 0.02 * (hit / MAX_RANGE)
-            measured = max(0.0, hit + self.random.normal(0.0, sigma))
+            noise = self.random.normal(0.0, sigma) if standard_noise is None else sigma * standard_noise[zone]
+            measured = max(0.0, hit + noise)
             distance_mm[zone] = int(measured * 1000.0)
             status[zone] = STATUS_VALID
         return distance_mm, status

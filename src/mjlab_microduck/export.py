@@ -282,6 +282,11 @@ def run_export(task_id: str, cfg: ExportConfig) -> ExportResult:
 
 
 def main():
+    from mjlab_microduck.avoidance import TASK as avoidance
+    if sys.argv[1:2] == [avoidance]:
+        # Local navigation has no joint output and cannot be published as a skill.
+        from mjlab_microduck.avoidance.export import run
+        return run(sys.argv[1:])
     # Parse first argument to choose the task.
     # Import tasks to populate the registry.
     import mjlab.tasks  # noqa: F401
