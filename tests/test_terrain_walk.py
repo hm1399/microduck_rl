@@ -35,9 +35,10 @@ V13 = "Mjlab-Velocity-Sym-Rough-V13-MicroDuck"
 V14 = "Mjlab-Velocity-Sym-Rough-V14-MicroDuck"
 V15 = "Mjlab-Velocity-Sym-Rough-V15-MicroDuck"
 V16 = "Mjlab-Velocity-Sym-Rough-V16-MicroDuck"
+V17 = "Mjlab-Velocity-Sym-Rough-V17-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -57,12 +58,13 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     assert record["task_id"] == task
     assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
     assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (
-        task in (V7, V8, V9, V10, V11, V12, V13, V14, V15, V16))
-    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task in (V14, V15, V16))
+        task in (V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17))
+    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task in (V14, V15, V16, V17))
     assert ("forward_yaw_drift" in cfg.env.rewards) == (task == V16)
-    if task in (V15, V16):
+    assert ("forward_heading_error" in cfg.env.rewards) == (task == V17)
+    if task in (V15, V16, V17):
         assert cfg.agent.algorithm.symmetry_cfg["mirror_loss_coeff"] == 4.0
-    if task in (V11, V12, V13, V14, V15, V16):
+    if task in (V11, V12, V13, V14, V15, V16, V17):
         assert cfg.env.commands["twist"].command_class is TerrainRecentLateralCommand
         assert cfg.env.rewards["lateral_walk_progress"].params["recent_weight"] == .5
         act, = cfg.env.scene.entities["robot"].articulation.actuators
@@ -884,6 +886,61 @@ def test_v16_only_adds_forward_drift_during_training(backlash):
             assert cost.func is terrain_mdp.forward_yaw_drift
             assert cost.weight == -.5 and cost.params == {"width_deg": 18.}
         assert a.rewards == b.rewards and "forward_yaw_drift" not in a.rewards
+
+
+@pytest.mark.parametrize("backlash", [False, True])
+def test_v17_isolates_forward_heading_reference(backlash):
+    def task(name):
+        return name.replace("-MicroDuck", "-Backlash-MicroDuck") if backlash else name
+
+    old, new = (load_rl_cfg(task(k)) for k in (V16, V17))
+    assert load_runner_cls(task(V17)) is MicroduckOnPolicyRunner
+    assert new.run_name == new.experiment_name == "microduck_terrain_walk_v17"
+    old.run_name = old.experiment_name = new.run_name
+    assert old == new
+    for play in (False, True):
+        a, b = (load_env_cfg(task(k), play=play) for k in (V16, V17))
+        assert a.commands == b.commands and a.observations == b.observations
+        assert a.terminations == b.terminations
+        assert a.scene.terrain.terrain_generator == b.scene.terrain.terrain_generator
+        assert b.scene.entities["robot"].articulation.actuators == a.scene.entities["robot"].articulation.actuators
+        if not play:
+            cost = b.rewards.pop("forward_heading_error")
+            assert cost.params.pop("from_command_start") is True
+            assert cost == a.rewards.pop("forward_yaw_drift")
+        assert a.rewards == b.rewards
+        assert not {"forward_yaw_drift", "forward_heading_error"}.intersection(b.rewards)
+
+
+def test_v17_charges_steady_diagonal_but_releases_after_realignment_or_resample():
+    degrees = lambda values: torch.deg2rad(torch.tensor(values, dtype=torch.float32))
+    yaw = degrees([20, -20, 0, 179, 25, 20])
+    term = SimpleNamespace(command=torch.tensor([[.30, 0., 0.]]).repeat(6, 1),
+                           recent_heading=degrees([20, -20, 20, 179, 25, 20]),
+                           start_heading=degrees([0, 0, 0, -179, 25, 0]),
+                           is_standing_env=torch.zeros(6, dtype=torch.bool),
+                           is_forward_env=torch.ones(6, dtype=torch.bool),
+                           is_heading_env=torch.zeros(6, dtype=torch.bool),
+                           is_world_env=torch.zeros(6, dtype=torch.bool))
+    robot = SimpleNamespace(data=SimpleNamespace(heading_w=yaw))
+    env = SimpleNamespace(scene={"robot": robot}, command_manager=SimpleNamespace(get_term=lambda _: term))
+    fn = terrain_mdp.forward_yaw_drift
+    old = fn(env)
+    new = fn(env, from_command_start=True)
+    assert old[0] == old[1] == 0 and new[0] == new[1] > .6
+    assert old[2] > .6 and new[2] == new[4] == 0 and 0 < new[3] < .02
+    term.start_heading[0] = yaw[0]
+    reset = fn(env, from_command_start=True)
+    assert reset[0] == 0 and torch.equal(reset[1:], new[1:])
+    for command in ([.2, 0., 0.], [0., 0., 0.], [-.2, 0., 0.], [0., .2, 0.],
+                    [.3, 0., .2], [.3, -.1, 0.]):
+        term.command[5] = torch.tensor(command)
+        assert fn(env, from_command_start=True)[5] == 0
+    term.command[5] = torch.tensor([.30, 0., 0.])
+    for field in ("is_standing_env", "is_heading_env", "is_world_env", "is_forward_env"):
+        getattr(term, field)[5].logical_not_()
+        assert fn(env, from_command_start=True)[5] == 0
+        getattr(term, field)[5].logical_not_()
 
 
 def test_v16_yaw_cost_charges_both_directions_even_before_forward_motion():

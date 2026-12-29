@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import torch
 
-from . import DIM, SHAPE, WEIGHTS
+from . import DIM, SHAPE, SIGNATURE, WEIGHTS
 from .body import Body
 from .sensors import HALF, MAX_AGE, cast, channels, panels, project, ray_grid, visibility, vote
 
@@ -26,6 +26,26 @@ def next_distance(best, actual, executing, safe):
     furthest = torch.maximum(actual.clamp(0., EXIT), best)
     new = torch.where(safe & executing, furthest-best, 0.)
     return furthest, new
+
+
+def valid_proposal(proposal):
+    """A stop must select the standing body and clear all three velocity channels."""
+    forward, lateral, turn = proposal.unbind(dim=1)
+    stopped = (proposal == 0.).all(dim=1)
+    moving = ((forward > 0.) & (forward <= .20) & (lateral.abs() <= .12) & (turn.abs() <= .30))
+    return torch.isfinite(proposal).all(dim=1) & (stopped | moving)
+
+
+def opening_compatible(route, yaw, drive, proposal):
+    """Check the proposed turn against the measured corridor, before releasing motion."""
+    error = route - yaw
+    turn = proposal[:, 2]
+    # All three possible targets lie on the same side of the duck outside this band.
+    offset = SIGNATURE["adjustment_rad"]
+    straight_ok = (error.abs() <= .095 + offset + 1e-6) & (turn == 0.)
+    arc_ok = ((error.abs() >= .095 - offset - 1e-6) & (turn * error > 0.)
+              & ((turn.abs() - .30).abs() <= 1e-6))
+    return (route == 0.) | (drive < 14) | (proposal[:, 0] == 0.) | straight_ok | arc_ok
 
 
 def select_layout(stage, draw):
@@ -139,8 +159,9 @@ class Course:
         active = (self.tick >= 0) & ~self.arrived & ~self.fault & ~self.cancelled
         self.request[:, 0] = torch.where(active, .20, 0.)
         result = torch.cat((self.frames.flatten(1), ages, sensors[:, :6],
-                            sensors[:, 6:20][:, self.body.head], self.previous, self.request,
-                            self.body.yaw[:, None], self.drive.float()[:, None].clamp_max(14.),
+                            sensors[:, 6:20][:, self.body.head], self.previous, self.request[:, :1],
+                            self.route[:, None], self.initial.float()[:, None], self.body.yaw[:, None],
+                            self.drive.float()[:, None].clamp_max(14.),
                             self.body.rest.float()[:, None].clamp_max(10.)), -1)
         if result.shape != (self.n, DIM):
             raise ValueError("Malformed observation")
@@ -162,8 +183,7 @@ class Course:
             self.route_seen |= initial
         healthy, clear, edge = visibility(self.frames[:, 0], self.waiting, self.route, self.watch)
         timely = (now >= self.clock[:, 0]) & (now < self.clock[:, 0]+MAX_AGE)
-        bad = ~torch.isfinite(proposed).all(1) | (proposed[:, 0] < 0.) | (proposed[:, 0] > .20)
-        bad |= (proposed[:, 1].abs() > .12) | (proposed[:, 2].abs() > .30)
+        bad = ~valid_proposal(proposed)
         self.fault |= ready & (~healthy | ~timely | bad | ((self.receipt >= 0) & ~fresh))
         ready &= ~self.fault
         blocked = ready & ~clear
@@ -184,7 +204,10 @@ class Course:
         self.look.copy_(torch.where(scan & ready, self.look+(target-self.look).clamp(-.035, .035), 0.))
         allowed = (ready & clear & fresh & ~release & ~self.waiting
                    & (self.walked | (self.body.rest >= 10)) & self.request[:, 0].gt(0.))
-        cmd = torch.where(allowed[:, None], proposed, 0.)
+        # A clear arc does not imply that driving straight through the panel is safe.
+        mismatch = allowed & ~opening_compatible(self.route, self.body.yaw, self.drive, proposed)
+        self.fault |= mismatch
+        cmd = torch.where((allowed & ~mismatch)[:, None], proposed, 0.)
         # During weight transfer, retain the validated side regardless of tiny
         # corrections. A stop still wins immediately. No joint filtering.
         launching = (self.drive < 14) & cmd[:, 0].gt(0.)
@@ -232,7 +255,9 @@ class Course:
         dlim = torch.where(planned_left, .0836793411, torch.where(planned_right, .0846621541, .0882201681))
         over = (self.held > 0) & ((self.held > tlim) | (self.stop_dist > dlim))
         self.held[self.body.rest >= 10] = 0
-        danger = impact | self.outside | (self.closest <= .05) | self.invalid | over
+        risks = torch.stack((impact, self.outside, self.closest <= .05, self.invalid, over,
+                             self.fault), dim=1)
+        danger = risks[:, :5].any(dim=1)
         running = (self.tick > 0) & ~self.arrived
         pos = self.body.d.qpos[:, 0] - self.start
         best, progress = next_distance(self.best, pos, moving, running & ~danger & (self.closest > .16))
@@ -265,7 +290,7 @@ class Course:
         self.previous.copy_(tw)
         stats = dict(executed=tw, visible=ready, waiting=self.waiting.clone(),
                      rejected=veto, danger=danger, complete=complete, timed_out=timeout,
-                     fault=self.fault.clone(), layout=self.layout.clone(), length=self.tick.clone(),
+                     fault=self.fault.clone(), risks=risks, layout=self.layout.clone(), length=self.tick.clone(),
                      cleared=self.minimum.clone(), support=support, raw=raw,
                      distance=self.body.d.qpos[:, 0]-self.start, travel=self.travel,
                      physical=self.body.last_obs, profile=self.body.late)

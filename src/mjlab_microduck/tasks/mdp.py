@@ -6890,18 +6890,20 @@ def _pure_lateral_command(term) -> torch.Tensor:
             & ~term.is_heading_env & ~term.is_world_env)
 
 
-def _recent_yaw_cost(env, term, width_deg: float, active: torch.Tensor) -> torch.Tensor:
+def _yaw_cost(env, reference: torch.Tensor, width_deg: float, active: torch.Tensor) -> torch.Tensor:
     if not 0. < width_deg <= 90.:
         raise ValueError("Invalid yaw width")
-    delta = env.scene[_DEFAULT_ASSET_CFG.name].data.heading_w - term.recent_heading
+    delta = env.scene[_DEFAULT_ASSET_CFG.name].data.heading_w - reference
     # Chord distance is periodic and avoids cancellation for small angles.
     ratio = torch.sin(.5 * delta) / math.sin(.5 * math.radians(width_deg))
     cost = -torch.expm1(-ratio.square())
     return torch.where(active, cost.nan_to_num(nan=1.), 0.)
 
 
-def forward_yaw_drift(env: ManagerBasedRlEnv, width_deg: float = 18.) -> torch.Tensor:
-    """Charge net turning from command onset, then over a rolling second.
+def forward_yaw_drift(
+    env: ManagerBasedRlEnv, width_deg: float = 18., *, from_command_start: bool = False,
+) -> torch.Tensor:
+    """Charge net turning over a rolling second (v16) or the whole command (v17).
 
     Only for dedicated body-frame forward draws. Keep the cost independent
     of measured speed so a slow first step cannot turn off the signal.
@@ -6909,7 +6911,8 @@ def forward_yaw_drift(env: ManagerBasedRlEnv, width_deg: float = 18.) -> torch.T
     term = env.command_manager.get_term("twist")
     active = (_straight_forward_command(term) & ~term.is_standing_env
               & ~term.is_heading_env & ~term.is_world_env)
-    return _recent_yaw_cost(env, term, width_deg, active)
+    reference = term.start_heading if from_command_start else term.recent_heading
+    return _yaw_cost(env, reference, width_deg, active)
 
 
 def lateral_yaw_drift(env: ManagerBasedRlEnv, width_deg: float = 24.) -> torch.Tensor:
@@ -6920,7 +6923,7 @@ def lateral_yaw_drift(env: ManagerBasedRlEnv, width_deg: float = 24.) -> torch.T
     Keep charging during slow or unsupported steps so turning cannot switch it off.
     """
     term = env.command_manager.get_term("twist")
-    return _recent_yaw_cost(env, term, width_deg, _pure_lateral_command(term))
+    return _yaw_cost(env, term.recent_heading, width_deg, _pure_lateral_command(term))
 
 
 def lateral_walk_progress(

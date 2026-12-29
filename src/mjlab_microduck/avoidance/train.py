@@ -43,10 +43,15 @@ def check_course(agent, count, seed, check_env):
         active = e.indices < width*20
         successes = torch.zeros_like(active)
         unsafe = torch.zeros_like(active)
-        for _ in range(1601):
+        first = torch.full_like(e.indices, -1)
+        causes = torch.zeros((len(active), 6), device=device, dtype=torch.bool)
+        for tick in range(1601):
             obs, _, ending, s = e.step(agent.actor(obs))
             successes |= active & s["complete"]
-            unsafe |= active & (s["danger"] | s["fault"])
+            hit = active & (s["danger"] | s["fault"])
+            first[hit & ~unsafe] = tick
+            causes |= active[:, None] & s["risks"]
+            unsafe |= hit
             active &= ~ending
             if not active.any():
                 break
@@ -54,6 +59,13 @@ def check_course(agent, count, seed, check_env):
         scores = successes[:width*20].reshape(width, 10, 2).sum(1).flatten().tolist()
         print(f"[avoidance] development update={count} stage={agent.curriculum.stage} "
               f"groups={scores} unsafe={int(unsafe.sum())}", flush=True)
+        if unsafe.any():
+            names = ("body", "boundary", "clearance", "reset", "braking", "fault")
+            for i in unsafe.nonzero().flatten().tolist():
+                reasons = [k for k, hit in zip(names, causes[i].tolist(), strict=True) if hit]
+                event = dict(update=count, row=i, layout=int(layout[i]), latency=bool(e.body.late[i]),
+                             tick=int(first[i]), causes=reasons)
+                print("[avoidance] unsafe", json.dumps(event), flush=True)
         agent.curriculum.record(count, scores, bool(unsafe.any()))
         return check_env
 

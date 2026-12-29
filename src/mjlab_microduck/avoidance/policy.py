@@ -11,7 +11,7 @@ import torch
 from torch import nn
 
 from mjlab_microduck.skill_contract import check_session
-from . import BODIES, DIM, SHAPE
+from . import BODIES, DIM, SHAPE, SIGNATURE
 
 
 def fingerprint(module):
@@ -115,10 +115,10 @@ class Avoidance(nn.Module):
                                      nn.Linear(96, 64), nn.ELU())
         self.actor = nn.Linear(64, 4)
         self.value = nn.Linear(64, 1)
-        self.register_buffer("commands", torch.tensor([[0., 0., 0.], [.20, 0., 0.],
-                                                       [.20, 0., .30], [.20, 0., -.30]]))
+        offset = SIGNATURE["adjustment_rad"]
+        self.register_buffer("adjustment", torch.tensor([0., 0., -offset, offset]))
         nn.init.orthogonal_(self.actor.weight, gain=.02)
-        # A mild prior for straight motion prevents perpetual one-step starts in free space.
+        # Prefer the calibrated line initially, with trainable stop and offset logits.
         with torch.no_grad():
             self.actor.bias.copy_(torch.tensor([-3., .75, 0., 0.]))
 
@@ -129,13 +129,17 @@ class Avoidance(nn.Module):
         return self.actor(hidden), self.value(hidden).squeeze(-1)
 
     def proposal(self, x, action):
-        twist = self.commands[action]
+        # The gate supplies a remembered, three-frame range vote and integrated gyro.
+        # The learner can stop or select the center, inner or outer approach.
+        route, initial, yaw = x[:, -5], x[:, -4], x[:, -3]
+        delta = route + route.sign() * self.adjustment[action] - yaw
+        arc = torch.where(delta.abs() > .095, .30 * delta.sign(), 0.)
+        straight = torch.where(initial > .5, 0., (-1.5 * yaw).clamp(-.30, .30))
+        steering = torch.where(route != 0., arc, straight)
         start = x[:, -2] < 14
-        side = torch.where(x[:, -2] > 0, x[:, -8], torch.where(action == 3, -.12, .12))
-        side = side.clamp(-.12, .12)
-        vx = twist[:, 0]
-        proposal = torch.stack((vx, torch.where(start, side, twist[:, 1]),
-                                torch.where(start, twist[:, 1], twist[:, 2])), -1)
+        side = torch.where(route < 0., -.12, .12)
+        proposal = torch.stack((torch.full_like(yaw, .20), torch.where(start, side, 0.),
+                                torch.where(start, 0., steering)), -1)
         # An all-zero request is never converted into a movement or a lateral start.
         enabled = (x[:, -6] > 0.) & (action != 0) & torch.isfinite(x).all(-1)
         return torch.where(enabled[:, None], proposal, torch.zeros_like(proposal))

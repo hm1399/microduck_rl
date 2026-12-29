@@ -1,13 +1,16 @@
 """Portable regression checks for the upper PPO contract. No body weights or network needed."""
 import copy
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
 from mjlab_microduck.avoidance import DIM, SIGNATURE, WEIGHTS
-from mjlab_microduck.avoidance.environment import next_distance, select_layout, terms
+from mjlab_microduck.avoidance.environment import (
+    next_distance, opening_compatible, select_layout, terms, valid_proposal,
+)
 from mjlab_microduck.avoidance.policy import Avoidance, fingerprint
 from mjlab_microduck.avoidance.ppo import Curriculum, PPO, STEPS, read_checkpoint, returns, seed_all
 from mjlab_microduck.avoidance.sensors import (HALF, cast, channels, panels, project, ray_grid,
@@ -18,6 +21,9 @@ from mjlab_microduck.sim.tof import Tof
 def test_signature_and_immutable_lower():
     assert DIM == 982 and SIGNATURE["limits"] == [.20, .12, .30]
     assert len(SIGNATURE["frozen"]) == 3
+    assert SIGNATURE["proposal"] == "opening-offset-v2"
+    assert SIGNATURE["features"][-6:] == ["requested_forward_m_s:1", "measured_opening_rad:1",
+            "first_launch:1", "gyro_yaw_rad:1", "drive_ticks:1", "rest_ticks:1"]
     assert SIGNATURE["output"] == ["vx_m_s", "vy_m_s", "yaw_rad_s"]
     with pytest.raises(ValueError):
         PPO({}, torch.nn.Linear(1, 1), "cpu")
@@ -29,14 +35,75 @@ def test_launch_held_and_zero_overrides():
     actions = torch.arange(4)
     assert not actor.proposal(x, actions).any()
     x[:, -6] = .20
-    assert torch.equal(actor.proposal(x, actions)[:, 1], torch.tensor([0., .12, .12, -.12]))
-    x[:, -2] = 13
-    x[:, -8] = .12
-    assert actor.proposal(x, actions)[3, 1] == .12
+    x[:, -5] = torch.tensor([.71, 0., .71, -.71])
+    for age in (0, 13):
+        x[:, -2] = age
+        proposal = actor.proposal(x, actions)
+        assert torch.equal(proposal[:, 1], torch.tensor([0., .12, .12, -.12]))
+        assert not proposal[:, 2].any()
     x[:, -2] = 14
-    assert torch.equal(actor.proposal(x, actions), actor.commands)
+    assert torch.equal(actor.proposal(x, actions), torch.tensor([
+        [0., 0., 0.], [.20, 0., 0.], [.20, 0., .30], [.20, 0., -.30]]))
     x[:, 4] = float("nan")
     assert not actor.proposal(x, actions).any()
+
+
+@pytest.mark.parametrize("side", [-1., 1.])
+def test_measured_opening_bounds_and_independent_veto(side):
+    actor = Avoidance()
+    x = torch.zeros(4, DIM)
+    x[:, -6], x[:, -5], x[:, -2] = .2, .71 * side, 14.
+    actions = torch.arange(4)
+    for yaw, turns in [(0., [0, 1, 1, 1]), (.60, [0, 1, 0, 1]),
+                       (.63, [0, 0, 0, 1]), (.71, [0, 0, 0, 0]), (1., [0, -1, -1, -1])]:
+        x[:, -3] = yaw * side
+        proposal = actor.proposal(x, actions)
+        assert torch.equal(proposal[:, 2], torch.tensor(turns) * .30 * side)
+        assert opening_compatible(x[:, -5], x[:, -3], x[:, -2], proposal).all()
+    x[:, -3] = 0.
+    wrong = torch.tensor([[.2, 0., 0.], [.2, 0., -.30 * side],
+                          [.2, 0., .30 * side], [0., 0., 0.]])
+    assert opening_compatible(x[:, -5], x[:, -3], x[:, -2], wrong).tolist() == [False, False, True, True]
+    x[:, -6] = 0.
+    assert not actor.proposal(x, actions).any()
+
+
+def test_only_three_zeroes_count_as_a_stop():
+    cases = torch.tensor([[0., 0., 0.], [0., .12, 0.], [0., 0., -.3], [0., 0., 1e-6],
+                          [-.1, 0., 0.], [.2, .12, 0.], [.2, 0., -.3], [.2, 0., .301],
+                          [.201, 0., 0.], [float("nan"), 0., 0.]])
+    assert valid_proposal(cases).tolist() == [True, False, False, False, False, True, True,
+                                              False, False, False]
+
+
+def test_course_logs_only_active_first_failures_before_aborting(monkeypatch, capsys):
+    from mjlab_microduck.avoidance import train
+
+    ids = torch.arange(160)
+    first = torch.zeros(160, dtype=torch.bool)
+    first[[3, 100]] = True
+    risks = torch.zeros(160, 6, dtype=torch.bool)
+    risks[:, 2] = first
+    report = dict(complete=~first, danger=first, fault=torch.zeros_like(first), risks=risks)
+    env = SimpleNamespace(indices=ids, body=SimpleNamespace(late=ids % 2 == 1),
+                          reset=lambda *a, **kw: None,
+                          step=lambda _: (None, None, torch.ones_like(first), report))
+    agent = SimpleNamespace(device="cpu", actor=lambda _: None, curriculum=Curriculum())
+    monkeypatch.setattr(train, "prepare", lambda _: None)
+    with pytest.raises(ValueError, match="Unsafe deterministic"):
+        train.check_course(agent, 100, 42, env)
+    text = capsys.readouterr().out
+    assert "groups=[10, 9] unsafe=1" in text
+    assert '"row": 3' in text and '"row": 100' not in text and '"clearance"' in text
+
+
+def test_no_opening_reuses_measured_gyro_correction_after_launch():
+    x = torch.zeros(4, DIM)
+    x[:, -6], x[:, -2] = .2, 14.
+    x[:, -3] = torch.tensor([.15, -.10, .30, -.30])
+    x[0, -4] = 1.
+    result = Avoidance().proposal(x, torch.tensor([1, 1, 2, 3]))
+    assert torch.allclose(result[:, 2], torch.tensor([0., .15, -.30, .30]))
 
 
 def test_extremes_finite_log_prob_of_real_sample_and_deterministic_output():

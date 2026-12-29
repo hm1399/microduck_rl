@@ -481,3 +481,17 @@ def make_microduck_terrain_v16_env_cfg(play: bool = False):
 
 MicroduckTerrainV16RlCfg = deepcopy(MicroduckTerrainV15RlCfg)
 MicroduckTerrainV16RlCfg.experiment_name = MicroduckTerrainV16RlCfg.run_name = "microduck_terrain_walk_v16"
+
+
+def make_microduck_terrain_v17_env_cfg(play: bool = False):
+    """Keep v16's scale and cost shape, measuring drift from each new forward command."""
+    cfg = make_microduck_terrain_v16_env_cfg(play=play)
+    if not play:
+        cost = cfg.rewards.pop("forward_yaw_drift")
+        cost.params["from_command_start"] = True
+        cfg.rewards["forward_heading_error"] = cost
+    return cfg
+
+
+MicroduckTerrainV17RlCfg = deepcopy(MicroduckTerrainV16RlCfg)
+MicroduckTerrainV17RlCfg.experiment_name = MicroduckTerrainV17RlCfg.run_name = "microduck_terrain_walk_v17"

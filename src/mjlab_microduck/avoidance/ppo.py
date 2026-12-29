@@ -16,7 +16,7 @@ from .policy import Avoidance, fingerprint
 
 STEPS = 24
 RECIPE = dict(steps=STEPS, gamma=.995, gae=.95, clip=.2, entropy=.005,
-              epochs=4, minibatches=4, lr=.0003, losses=WEIGHTS, version=1,
+              epochs=4, minibatches=4, lr=.0003, losses=WEIGHTS, version=2,
               stages=[1, 3, 6, 8], check=100, consecutive=2)
 
 

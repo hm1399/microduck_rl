@@ -11,10 +11,12 @@ BODIES = {
 }
 SHAPE = (3, 5, 8, 8)  # newest first, channel, row, left to right
 FEATURES = ("frame_age_s:3", "gyro_rad_s:3", "projected_gravity:3", "head_joint_delta_rad:4",
-            "previous_twist:3", "desired_twist:3", "gyro_yaw_rad:1", "drive_ticks:1", "rest_ticks:1")
+            "previous_twist:3", "requested_forward_m_s:1", "measured_opening_rad:1",
+            "first_launch:1", "gyro_yaw_rad:1", "drive_ticks:1", "rest_ticks:1")
 DIM = 3 * 5 * 64 + sum(int(term.split(":")[1]) for term in FEATURES)
 SIGNATURE = dict(task=TASK, channels=["distance_m", "valid", "empty", "vertical", "lateral"],
                  layout="history,channels,rows,columns", frames=3, features=list(FEATURES),
                  observation=DIM, output=["vx_m_s", "vy_m_s", "yaw_rad_s"],
-                 limits=[.2, .12, .3], frequency=50, substeps=4, proposal="categorical-v1",
-                 safety="C1-flat-panels-v1", frozen=BODIES)
+                 limits=[.2, .12, .3], frequency=50, substeps=4, proposal="opening-offset-v2",
+                 actions=["stop", "center", "inner", "outer"], adjustment_rad=.03,
+                 safety="C2-flat-panels-v2", frozen=BODIES)

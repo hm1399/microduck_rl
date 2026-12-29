@@ -17,6 +17,15 @@ outputs are absolute speed proposals in m/s, m/s and rad/s. They require the
 clearance, command-age and cancellation checks. Keep this model out of the
 61-input joint policy loader and hardware publisher.
 
+The second A1 run uses `opening-offset-v2`. A three-frame range vote supplies a
+remembered opening angle. Two formerly unused command channels now hold that
+angle and the first-launch flag. The forward request remains at input index
+976. The four actions select an immediate stop or a calibrated approach with
+zero, −0.03 or +0.03 rad adjustment to the turn magnitude. The release gate
+checks turn compatibility separately. An empty corridor uses the calibrated
+gyro correction. Load only checkpoints and exports with the matching signature.
+Use a new tag and a new optimizer when moving from the initial A1 version.
+
 The workspace launcher verifies and stages three private, normalized exports
 under `build/avoidance-bodies/<name>/policy.onnx`. It starts the upper actor,
 critic and optimizer from scratch. The following commands document the inner
@@ -127,6 +136,7 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | `Mjlab-Velocity-Sym-Rough-V14-MicroDuck` | groundcontact, ramps, low boards | v11 with a bounded cost for the last second of net yaw on pure side commands (24° width, −0.5 weight). Both variants keep v11 actuator timing, observations and playback. |
 | `Mjlab-Velocity-Sym-Rough-V15-MicroDuck` | groundcontact, ramps, low boards | v14 with the PPO mirror loss coefficient raised from 2.0 to 4.0. Both variants reuse v14 training and play environments. No action blending or data augmentation. |
 | `Mjlab-Velocity-Sym-Rough-V16-MicroDuck` | groundcontact, ramps, low boards | v15 plus training-only `forward_yaw_drift` (−0.5, 18°) on pure forward commands. Tracks net yaw since the command began, capped at one second of history. Both standard and backlash retain the v15 latency and play settings. |
+| `Mjlab-Velocity-Sym-Rough-V17-MicroDuck` | groundcontact, ramps, low boards | Replaces v16's rolling forward yaw cost with `forward_heading_error` (−0.5, 18°) against the heading at command onset. Reuses the post-reset reference in both variants. Keeps the side cost, commands and observations unchanged. |
 | `Mjlab-VelStand-{Flat,Rough}-MicroDuck` | flat/rough | Walking + fall recovery in one policy |
 | `Mjlab-StandUp-{Flat,Rough}-MicroDuck` | flat/rough | Stand up from face-down/face-up/sitting, then hold the stand + body-pose control |
 | `v6.11-FaceUpStand` | flat | Rear-tilt recovery from the original v6 checkpoint. Recovery time scores zero at 3 s, with quadratic early credit and increasing late cost. The longest uninterrupted stand earns up to 8 points over 5 s. |

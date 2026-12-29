@@ -17,7 +17,7 @@ class MicroduckOnPolicyRunner(VelocityOnPolicyRunner):
     def __init__(self, env, train_cfg: dict, log_dir=None, device="cpu", **kwargs):
         super().__init__(env, train_cfg, log_dir, device, **kwargs)
         experiment = train_cfg.get("experiment_name")
-        if experiment in ("microduck_terrain_walk_v15", "microduck_terrain_walk_v16"):
+        if experiment in ("microduck_terrain_walk_v15", "microduck_terrain_walk_v16", "microduck_terrain_walk_v17"):
             version = experiment.rsplit("_", 1)[1]
             # Verify the live PPO setting, since the logged MSE is unweighted.
             live = self.alg.symmetry
@@ -88,6 +88,7 @@ from .microduck_terrain_env_cfg import (
     MicroduckTerrainV14RlCfg,
     MicroduckTerrainV15RlCfg,
     MicroduckTerrainV16RlCfg,
+    MicroduckTerrainV17RlCfg,
     make_microduck_terrain_env_cfg,
     make_microduck_terrain_v2_env_cfg,
     make_microduck_terrain_v3_env_cfg,
@@ -103,6 +104,7 @@ from .microduck_terrain_env_cfg import (
     make_microduck_terrain_v13_env_cfg,
     make_microduck_terrain_v14_env_cfg,
     make_microduck_terrain_v16_env_cfg,
+    make_microduck_terrain_v17_env_cfg,
     set_terrain_v12_target_period,
     set_terrain_v13_target_mix,
 )
@@ -379,6 +381,14 @@ register_mjlab_task(
     env_cfg=make_microduck_terrain_v16_env_cfg(),
     play_env_cfg=make_microduck_terrain_v16_env_cfg(play=True),
     rl_cfg=MicroduckTerrainV16RlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-Velocity-Sym-Rough-V17-MicroDuck",
+    env_cfg=make_microduck_terrain_v17_env_cfg(),
+    play_env_cfg=make_microduck_terrain_v17_env_cfg(play=True),
+    rl_cfg=MicroduckTerrainV17RlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
@@ -919,6 +929,7 @@ _BACKLASH_TASKS = (
     ("Mjlab-Velocity-Sym-Rough-V14-Backlash-MicroDuck", make_microduck_terrain_v14_env_cfg, {}, MicroduckTerrainV14RlCfg, _BL_GROUNDCONTACT),
     ("Mjlab-Velocity-Sym-Rough-V15-Backlash-MicroDuck", make_microduck_terrain_v14_env_cfg, {}, MicroduckTerrainV15RlCfg, _BL_GROUNDCONTACT),
     ("Mjlab-Velocity-Sym-Rough-V16-Backlash-MicroDuck", make_microduck_terrain_v16_env_cfg, {}, MicroduckTerrainV16RlCfg, _BL_GROUNDCONTACT),
+    ("Mjlab-Velocity-Sym-Rough-V17-Backlash-MicroDuck", make_microduck_terrain_v17_env_cfg, {}, MicroduckTerrainV17RlCfg, _BL_GROUNDCONTACT),
     ("Mjlab-VelStand-Flat-Backlash-MicroDuck", make_microduck_velstand_env_cfg, {}, MicroduckVelStandRlCfg, _BL_ALLCOLLISIONS),
     ("Mjlab-VelStand-Rough-Backlash-MicroDuck", make_microduck_velstand_env_cfg, {"rough": True}, MicroduckVelStandRlCfg, _BL_ALLCOLLISIONS),
     ("Mjlab-StandUp-Flat-Backlash-MicroDuck", make_microduck_standup_env_cfg, {}, MicroduckStandUpRlCfg, _BL_GROUNDCONTACT),
@@ -946,6 +957,7 @@ for _task_id, _make_cfg, _kw, _rl_cfg, _robot_cfg in _BACKLASH_TASKS:
         make_microduck_terrain_v11_env_cfg, make_microduck_terrain_v12_env_cfg,
         make_microduck_terrain_v13_env_cfg, make_microduck_terrain_v14_env_cfg,
         make_microduck_terrain_v16_env_cfg,
+        make_microduck_terrain_v17_env_cfg,
     ):
         # The model swap above also swaps in a fresh actuator. Keep the
         # same lag envelope for an apples-to-apples backlash comparison.
