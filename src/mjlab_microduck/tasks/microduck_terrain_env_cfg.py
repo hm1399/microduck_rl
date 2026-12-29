@@ -1,16 +1,19 @@
 """Transfer the final symmetric flat walker to low, bidirectional terrain."""
 from copy import deepcopy
 from dataclasses import dataclass
+import json
 
 import mujoco
 import numpy as np
 import torch
+from mjlab.managers.metrics_manager import MetricsTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.terrains import BoxFlatTerrainCfg
 from mjlab.terrains.terrain_generator import (
     SubTerrainCfg, TerrainGeneratorCfg, TerrainGeometry, TerrainOutput,
 )
 
+from mjlab_microduck import heading_feedback as hold
 from mjlab_microduck.robot.microduck_constants import MICRODUCK_STANDUP_ROBOT_CFG
 from mjlab_microduck.terrain import deck
 from . import mdp
@@ -495,3 +498,147 @@ def make_microduck_terrain_v17_env_cfg(play: bool = False):
 
 MicroduckTerrainV17RlCfg = deepcopy(MicroduckTerrainV16RlCfg)
 MicroduckTerrainV17RlCfg.experiment_name = MicroduckTerrainV17RlCfg.run_name = "microduck_terrain_walk_v17"
+
+
+class TerrainHeadingCommand(TerrainRecentLateralCommand):
+    """Keep the original draw and deliver a corrected yaw-rate request."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        if env.cfg.decimation != hold.DECIMATION or abs(env.physics_dt - hold.DT) > 1.e-9:
+            raise ValueError("Heading hold requires a 200 Hz IMU and 50 Hz commands")
+        model = env.sim.mj_model
+        self.gyro = int(model.sensor("robot/imu_ang_vel").adr[0])
+        self.trunk = model.body("robot/trunk_base").id
+        self.active = torch.zeros_like(self._pending_heading)
+        self.bad_imu = torch.zeros_like(self.active)
+        self.angle = torch.zeros_like(self.start_heading)
+        self.delayed = torch.zeros_like(self.angle)
+        self.correction = torch.zeros_like(self.angle)
+        self._applied = self.vel_command_b.clone()
+        self._samples = self._ticks = 0
+        self._seen = torch.zeros((), device=self.device, dtype=torch.long)
+        self._reported_fault = False
+
+    @property
+    def requested_twist(self):
+        return self.vel_command_b
+
+    @property
+    def command(self):
+        return self._applied
+
+    def sample(self, data):
+        # Only the two body-frame components of up and angular velocity.
+        up = data.xmat[:, self.trunk, 2, 1:]
+        omega = data.sensordata[:, self.gyro+1:self.gyro+3]
+        rate = (omega * up).sum(-1) / up.square().sum(-1).clamp_min(hold.MIN_DENOM)
+        self.bad_imu |= ~torch.isfinite(rate)
+        self.angle.add_(torch.where(self.active & ~self.bad_imu, rate * hold.DT, 0.))
+        self.bad_imu |= ~torch.isfinite(self.angle)
+        self.angle.masked_fill_(self.bad_imu, 0.)
+        self._samples += 1
+        return self.angle.abs()
+
+    def _update_command(self):
+        pending = self._pending_heading.clone()
+        super()._update_command()
+        x, y, z = self.requested_twist.unbind(-1)
+        eligible = (self.is_forward_env & ~self.is_world_env & ~self.is_heading_env
+                    & ~self.is_standing_env & (x >= hold.MIN_SPEED) & (y == 0.) & (z == 0.))
+        restart = pending | ~eligible | ~self.active | (x != self._applied[:, 0])
+        self.active.copy_(eligible)
+        self.angle.masked_fill_(restart, 0.)
+        self.delayed.masked_fill_(restart, 0.)
+        self.bad_imu.masked_fill_(pending, False)
+        self.correction.masked_fill_(restart, 0.)
+        if self._samples:
+            if self._samples != hold.DECIMATION:
+                raise RuntimeError("Incomplete heading feedback tick")
+            error = torch.atan2(self.delayed.sin(), self.delayed.cos())
+            error = error.sign() * (error.abs() - hold.DEADBAND).clamp_min(0.)
+            self.correction.copy_((-hold.GAIN * error).clamp(-hold.LIMIT, hold.LIMIT))
+            self.delayed.copy_(self.angle)
+            self._samples = 0
+            self._ticks += 1
+            if self._ticks <= 100:
+                self._seen.add_((self.correction.abs() > .001).sum())
+                if self._ticks == 100:
+                    print(f"[terrain-v18] imu_hz=200 delay=1 gain={hold.GAIN} limit={hold.LIMIT}"
+                          f" deadband={hold.DEADBAND} corrected={int(self._seen)}", flush=True)
+        self._applied.copy_(self.requested_twist)
+        self._applied[:, 2].add_(self.correction)
+
+
+@dataclass(kw_only=True)
+class TerrainHeadingCommandCfg(TerrainRecentLateralCommandCfg):
+    command_class = TerrainHeadingCommand
+
+
+def _heading_sample(env):
+    return env.command_manager.get_term("twist").sample(env.sim.data)
+
+
+_V18_REWARDS = ("lateral_yaw_drift", "forward_heading_error", "lateral_walk_progress",
+                "straight_walk_progress", "level_head_walking")
+
+
+def _heading_audit(env):
+    """Read actual weighted per-step rewards before reset. Reports only the first 120 ticks."""
+    term = env.command_manager.get_term("twist")
+    tick = term._ticks + 1  # CommandManager updates after metrics, including after a fall.
+    if tick <= 120:
+        manager = env.reward_manager
+        if tick == 1:
+            term._proof_idx = tuple(list(manager.active_terms).index(k) for k in _V18_REWARDS)
+            term._proof = torch.zeros(len(_V18_REWARDS)+4, dtype=torch.long, device=env.device)
+        values = manager._step_reward[:, term._proof_idx]
+        side = mdp._pure_lateral_command(term)
+        wrong = (~torch.isfinite(values).all(-1) | (values[:, :2] > 0.).any(-1)
+                 | (values[:, 2:] < 0.).any(-1)
+                 | (~side & ((values[:, 0] != 0.) | (values[:, 2] != 0.))))
+        extra = torch.stack((side, side & env.reset_buf, wrong, term.active), -1)
+        term._proof.add_(torch.cat((values != 0., extra), -1).sum(0))
+        if tick == 120:
+            keys = (*_V18_REWARDS, "side", "side_ended", "invalid", "eligible")
+            counts = dict(zip(keys, term._proof.tolist(), strict=True))
+            counts["samples"] = tick * env.num_envs
+            print("[terrain-v18] step_rewards", json.dumps(counts), flush=True)
+    return term.correction.abs()
+
+
+def _v18_numerical_fault(env, sensor_names=()):
+    """Capture the first affected row and fields before the automatic reset."""
+    term = env.command_manager.get_term("twist")
+    bad = mdp.robot_state_is_nan(env, sensor_names=sensor_names) | term.bad_imu
+    if not term._reported_fault and bad.any():
+        row = int(bad.nonzero()[0, 0])
+        d = env.scene["robot"].data
+        names = ("joint_pos", "joint_vel", "root_link_pos_w", "root_link_quat_w",
+                 "root_link_lin_vel_w", "root_link_ang_vel_w")
+        fields = {k: getattr(d, k)[row] for k in names}
+        for name in sensor_names:
+            if name in env.scene.sensors:
+                force = getattr(env.scene.sensors[name].data, "force", None)
+                if force is not None:
+                    fields[name + ".force"] = force[row]
+        failed = {k: (~torch.isfinite(t)).nonzero().tolist()
+                  for k, t in fields.items() if not torch.isfinite(t).all()}
+        print(f"[terrain-v18] nonfinite step={env.common_step_counter} row={row}"
+              f" count={int(bad.sum())} imu={bool(term.bad_imu[row])} fields={failed}", flush=True)
+        term._reported_fault = True
+    return bad
+
+
+def make_microduck_terrain_v18_env_cfg(play: bool = False):
+    cfg = make_microduck_terrain_v17_env_cfg(play=play)
+    cfg.commands["twist"] = TerrainHeadingCommandCfg(**vars(cfg.commands["twist"]))
+    cfg.metrics["heading_imu_abs_rad"] = MetricsTermCfg(func=_heading_sample, per_substep=True)
+    if not play:
+        cfg.metrics["heading_correction_abs"] = MetricsTermCfg(func=_heading_audit)
+    cfg.terminations["nan_state"].func = _v18_numerical_fault
+    return cfg
+
+
+MicroduckTerrainV18RlCfg = deepcopy(MicroduckTerrainV17RlCfg)
+MicroduckTerrainV18RlCfg.experiment_name = MicroduckTerrainV18RlCfg.run_name = "microduck_terrain_walk_v18"

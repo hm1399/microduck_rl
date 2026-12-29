@@ -12,7 +12,7 @@ from mjlab_microduck.tasks import MicroduckOnPolicyRunner
 from mjlab_microduck.robot.microduck_constants import get_backlash_spec, get_standup_spec, get_walk_spec
 from mjlab_microduck.tasks import mdp as terrain_mdp
 from mjlab_microduck.tasks.microduck_terrain_env_cfg import (
-    TerrainLateralCommand, TerrainLateralCommandCfg,
+    TerrainHeadingCommand, TerrainLateralCommand, TerrainLateralCommandCfg,
     TerrainRecentLateralCommand, TerrainSyncedLateralCommand,
     TerrainReverseCommand, TerrainReverseCommandCfg, TerrainStraightForwardCommandCfg,
     WalkStripCfg, make_microduck_terrain_env_cfg, set_terrain_v12_target_period,
@@ -36,9 +36,10 @@ V14 = "Mjlab-Velocity-Sym-Rough-V14-MicroDuck"
 V15 = "Mjlab-Velocity-Sym-Rough-V15-MicroDuck"
 V16 = "Mjlab-Velocity-Sym-Rough-V16-MicroDuck"
 V17 = "Mjlab-Velocity-Sym-Rough-V17-MicroDuck"
+V18 = "Mjlab-Velocity-Sym-Rough-V18-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -58,14 +59,15 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     assert record["task_id"] == task
     assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
     assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (
-        task in (V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17))
-    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task in (V14, V15, V16, V17))
+        task in (V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18))
+    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task in (V14, V15, V16, V17, V18))
     assert ("forward_yaw_drift" in cfg.env.rewards) == (task == V16)
-    assert ("forward_heading_error" in cfg.env.rewards) == (task == V17)
-    if task in (V15, V16, V17):
+    assert ("forward_heading_error" in cfg.env.rewards) == (task in (V17, V18))
+    if task in (V15, V16, V17, V18):
         assert cfg.agent.algorithm.symmetry_cfg["mirror_loss_coeff"] == 4.0
-    if task in (V11, V12, V13, V14, V15, V16, V17):
-        assert cfg.env.commands["twist"].command_class is TerrainRecentLateralCommand
+    if task in (V11, V12, V13, V14, V15, V16, V17, V18):
+        assert cfg.env.commands["twist"].command_class is (
+            TerrainHeadingCommand if task == V18 else TerrainRecentLateralCommand)
         assert cfg.env.rewards["lateral_walk_progress"].params["recent_weight"] == .5
         act, = cfg.env.scene.entities["robot"].articulation.actuators
         assert act.delay_update_period == (1000 if task == V12 else 200)
@@ -1050,3 +1052,153 @@ def test_mixed_bam_delivers_only_selected_position_targets(monkeypatch, stride):
         assert torch.equal(got.position_target, expected)
         assert got.pos is cmd.pos and got.vel is cmd.vel
         assert got.velocity_target is cmd.velocity_target and got.effort_target is cmd.effort_target
+
+
+@pytest.mark.parametrize("backlash", [False, True])
+def test_v18_preserves_task_and_adds_a_single_imu_clock(backlash):
+    def task(name):
+        return name.replace("-MicroDuck", "-Backlash-MicroDuck") if backlash else name
+
+    old, new = (load_rl_cfg(task(v)) for v in (V17, V18))
+    assert load_runner_cls(task(V18)) is MicroduckOnPolicyRunner
+    assert new.run_name == new.experiment_name == "microduck_terrain_walk_v18"
+    old.run_name = old.experiment_name = new.run_name
+    assert old == new
+    for play in (False, True):
+        a, b = (load_env_cfg(task(v), play=play) for v in (V17, V18))
+        assert b.commands["twist"].command_class is TerrainHeadingCommand
+        assert b.metrics.pop("heading_imu_abs_rad").per_substep
+        if not play:
+            assert not b.metrics.pop("heading_correction_abs").per_substep
+        assert b.metrics == a.metrics and b.observations == a.observations and b.rewards == a.rewards
+        assert b.scene.entities["robot"].articulation.actuators == a.scene.entities["robot"].articulation.actuators
+        assert b.scene.terrain.terrain_generator == a.scene.terrain.terrain_generator
+        assert b.terminations["nan_state"].params == a.terminations["nan_state"].params
+        for k, v in vars(a.commands["twist"]).items():
+            assert getattr(b.commands["twist"], k) == v
+
+
+def test_heading_feedback_releases_on_turn_side_stop_and_replacement():
+    from mjlab_microduck.heading_feedback import ForwardHeading
+    h = ForwardHeading()
+    forward = [.3, 0., 0.]
+    up = np.array([.6, .8])
+    for sign in (1, -1):
+        for change in ([.3, 0., -.01], [.3, .1, 0.], [-.3, 0., 0.], [.2, 0., 0.],
+                       [0., 0., 0.], [.35, 0., 0.]):
+            h.reset()
+            values = []
+            for _ in range(10):
+                values.append(h.request(forward))
+                for _ in range(4):
+                    h.sample(sign * 5 * up, up)
+            assert values[:2] == [0., 0.] and values[-1] == pytest.approx(-.6 * sign)
+            assert h.angle == pytest.approx(.9 * sign)
+            assert h.request(change) == change[2] and h.angle == h.delayed == 0.
+    h.reset()
+    h.request(forward)
+    with pytest.raises(ValueError, match="200 Hz"):
+        h.request(forward)
+    h.request(forward)
+    with pytest.raises(ValueError, match="sample"):
+        h.sample(up * np.nan, up)
+    assert h.request(forward) == 0.
+    with pytest.raises(ValueError, match="twist"):
+        h.request([.30, np.nan, 0.])
+
+
+def test_feedback_same_as_simulation_and_partial_reset(monkeypatch):
+    from mjlab_microduck.heading_feedback import ForwardHeading
+    n = 10
+
+    def setup(self, cfg, env):
+        self._env = env
+        self.vel_command_b = torch.tensor([[.3, 0., 0.]] * n)
+        self.vel_command_b[3:7] = torch.tensor([[.3, 0., .2], [-.3, 0., 0.],
+                                              [.3, .01, 0.], [.2, 0., 0.]])
+        self.start_heading = torch.zeros(n)
+        self._pending_heading = torch.ones(n, dtype=torch.bool)
+        self.is_forward_env = torch.arange(n) < 9
+        self.is_standing_env = torch.arange(n) == 7
+        self.is_world_env = torch.arange(n) == 8
+        self.is_heading_env = torch.zeros(n, dtype=torch.bool)
+
+    monkeypatch.setattr(TerrainRecentLateralCommand, "__init__", setup)
+    monkeypatch.setattr(TerrainRecentLateralCommand, "_update_command",
+                        lambda self: self._pending_heading.zero_())
+    model = SimpleNamespace(sensor=lambda name: SimpleNamespace(adr=[0]),
+                            body=lambda name: SimpleNamespace(id=0))
+    env = SimpleNamespace(sim=SimpleNamespace(mj_model=model), physics_dt=.005,
+                          cfg=SimpleNamespace(decimation=4), device="cpu", num_envs=n)
+    term = TerrainHeadingCommand(None, env)
+    data = SimpleNamespace(sensordata=torch.zeros(n, 3), xmat=torch.eye(3).repeat(n, 1, 1, 1))
+    data.sensordata[:3, 2] = torch.tensor([3., -3., 3.])
+    term._update_command()
+    assert term.active.tolist() == [True]*3 + [False]*7
+    intent = term.requested_twist.clone()
+    refs = [ForwardHeading() for _ in range(3)]
+    for tick in range(30):
+        if tick == 7:
+            term._pending_heading[2] = True
+            refs[2].reset()
+        term._update_command()
+        assert torch.equal(term.requested_twist, intent)
+        assert torch.equal(term.command[3:], intent[3:])
+        assert torch.equal(terrain_mdp._straight_forward_command(term)[:3], torch.ones(3, dtype=torch.bool))
+        for i, ref in enumerate(refs):
+            assert term.command[i, 2].item() == pytest.approx(ref.request(intent[i].numpy()), abs=1.e-6)
+        if tick == 7:
+            assert term.command[2, 2] == 0 and term.command[1, 2] > 0
+        for _ in range(4):
+            term.sample(data)
+            for i, ref in enumerate(refs):
+                ref.sample(data.sensordata[i, 1:].numpy(), data.xmat[i, 0, 2, 1:].numpy())
+        term._update_command()
+    data.sensordata[1, 2] = float("nan")
+    term.sample(data)
+    assert term.bad_imu.nonzero().tolist() == [[1]] and term.angle.isfinite().all()
+    with pytest.raises(RuntimeError, match="Incomplete"):
+        term._update_command()
+
+
+def test_report_first_unstable_field_before_reset(capsys):
+    from mjlab_microduck.tasks.microduck_terrain_env_cfg import _v18_numerical_fault
+    fields = ("joint_pos", "joint_vel", "root_link_pos_w", "root_link_quat_w",
+              "root_link_lin_vel_w", "root_link_ang_vel_w")
+    d = SimpleNamespace(**{k: torch.zeros(2, 4) for k in fields})
+    d.joint_vel[1, 2] = float("inf")
+    term = SimpleNamespace(bad_imu=torch.zeros(2, dtype=torch.bool), _reported_fault=False)
+    env = SimpleNamespace(scene={"robot": SimpleNamespace(data=d)}, common_step_counter=17,
+                          command_manager=SimpleNamespace(get_term=lambda _: term))
+    for _ in range(2):
+        assert _v18_numerical_fault(env).tolist() == [False, True]
+    msg = capsys.readouterr().out
+    assert msg.count("nonfinite") == 1 and "step=17 row=1" in msg and "'joint_vel': [[2]]" in msg
+    d.joint_vel.zero_()
+    term.bad_imu[0] = True
+    assert _v18_numerical_fault(env).tolist() == [True, False]
+
+
+def test_heading_signal_uses_physical_steps_before_episode_end(capsys):
+    import json
+    from mjlab_microduck.tasks.microduck_terrain_env_cfg import _heading_audit, _V18_REWARDS
+
+    flags = torch.zeros(3, dtype=torch.bool)
+    term = SimpleNamespace(command=torch.tensor([[0., .20, 0.], [.30, 0., .30], [-.20, 0., 0.]]),
+                           is_standing_env=flags, is_world_env=flags, is_heading_env=flags,
+                           is_forward_env=torch.tensor([False, True, False]), correction=torch.zeros(3))
+    term.active = term.is_forward_env
+    table = torch.tensor([[-.1, 0., .3, 0., .01], [0., -.5, 0., .6, .01], [0., 0., 0., 0., .01]])
+    env = SimpleNamespace(device="cpu", num_envs=3, reset_buf=flags,
+                          command_manager=SimpleNamespace(get_term=lambda _: term),
+                          reward_manager=SimpleNamespace(active_terms=_V18_REWARDS, _step_reward=table))
+    for tick in range(121):
+        term._ticks = tick
+        if tick == 119:
+            table[2, 0] = 0.01
+        _heading_audit(env)
+    line, = capsys.readouterr().out.splitlines()
+    result = json.loads(line.split("step_rewards ", 1)[1])
+    assert result["samples"] == 360 and result["side_ended"] == 0
+    assert result["side"] == result["lateral_walk_progress"] == 120
+    assert result["invalid"] == 1 and result["forward_heading_error"] == 120

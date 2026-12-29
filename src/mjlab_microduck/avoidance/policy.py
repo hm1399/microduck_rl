@@ -11,7 +11,7 @@ import torch
 from torch import nn
 
 from mjlab_microduck.skill_contract import check_session
-from . import BODIES, DIM, SHAPE, SIGNATURE, in_bend
+from . import BODIES, DIM, SHAPE, SIGNATURE, in_bend, launch_right
 
 
 def fingerprint(module):
@@ -137,7 +137,7 @@ class Avoidance(nn.Module):
         straight = torch.where(initial > .5, 0., (-1.5 * yaw).clamp(-.30, .30))
         steering = torch.where(route != 0., arc, straight)
         start = x[:, -2] < 14
-        side = torch.where(route < 0., -.12, .12)
+        side = torch.where(launch_right(route, initial > .5, yaw), -.12, .12)
         speed = torch.where(in_bend(route, yaw, x[:, -2]), SIGNATURE["bend_speed_m_s"], .20)
         proposal = torch.stack((speed, torch.where(start, side, 0.),
                                 torch.where(start, 0., steering)), -1)

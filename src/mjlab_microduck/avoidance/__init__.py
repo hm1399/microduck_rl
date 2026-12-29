@@ -17,10 +17,15 @@ DIM = 3 * 5 * 64 + sum(int(term.split(":")[1]) for term in FEATURES)
 SIGNATURE = dict(task=TASK, channels=["distance_m", "valid", "empty", "vertical", "lateral"],
                  layout="history,channels,rows,columns", frames=3, features=list(FEATURES),
                  observation=DIM, output=["vx_m_s", "vy_m_s", "yaw_rad_s"],
-                 limits=[.2, .12, .3], frequency=50, substeps=4, proposal="opening-offset-v3",
+                 limits=[.2, .12, .3], frequency=50, substeps=4, proposal="opening-offset-v4",
                  actions=["stop", "center", "inner", "outer"], adjustment_rad=.03,
                  selection="sum-identical-twists", bend_yaw_rad=.55, bend_speed_m_s=.16,
-                 safety="C2-flat-panels-v3", frozen=BODIES)
+                 safety="C2-flat-panels-v3", restart="gyro-after-straight", frozen=BODIES)
+
+
+def launch_right(route, initial, yaw):
+    """Respect the measured opening. On a straight restart, shift against accumulated yaw."""
+    return (route < 0.) | ((route == 0.) & ~initial & (yaw > 0.))
 
 
 def in_bend(route, yaw, drive):

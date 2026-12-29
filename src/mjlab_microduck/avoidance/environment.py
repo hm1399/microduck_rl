@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import torch
 
-from . import DIM, SHAPE, SIGNATURE, WEIGHTS, in_bend
+from . import DIM, SHAPE, SIGNATURE, WEIGHTS, in_bend, launch_right
 from .body import Body
 from .sensors import HALF, MAX_AGE, cast, channels, panels, project, ray_grid, visibility, vote
 
@@ -218,10 +218,10 @@ class Course:
         mismatch = allowed & ~opening_compatible(self.route, self.body.yaw, self.drive, proposed)
         self.fault |= mismatch
         cmd = torch.where((allowed & ~mismatch)[:, None], proposed, 0.)
-        # During weight transfer, retain the validated side regardless of tiny
-        # corrections. A stop still wins immediately. No joint filtering.
+        # A newly confirmed opening can be newer than the observation used
+        # for this proposal. Recheck the side without converting a stop into motion.
         launching = (self.drive < 14) & cmd[:, 0].gt(0.)
-        start_side = torch.where(self.route < 0., -.12, .12)
+        start_side = torch.where(launch_right(self.route, self.initial, self.body.yaw), -.12, .12)
         cmd[:, 1] = torch.where(launching, start_side, 0.)
         cmd[:, 2] = torch.where(launching, 0., cmd[:, 2])
         self.gave_way |= blocked & self.walked
@@ -235,6 +235,7 @@ class Course:
         if proposal.shape != (self.n, 3) or not torch.isfinite(proposal).all():
             raise FloatingPointError("Invalid absolute velocity proposal")
         tw, blocked, ready, allowed, pending = self.gate(proposal)
+        launch_state = torch.stack((self.route, self.initial, self.body.yaw, self.drive), -1)
         moving = tw[:, 0] > 0.
         stop = self.walked & ~moving
         self.held.copy_(torch.where(stop, 1, torch.where(self.held > 0, self.held+1, 0)))
@@ -303,7 +304,7 @@ class Course:
         reward = raw @ self.weights
         self.previous.copy_(tw)
         stats = dict(executed=tw, visible=ready, waiting=self.waiting.clone(), pending=pending,
-                     allowed=allowed,
+                     allowed=allowed, measured_block=blocked, launch_state=launch_state,
                      rejected=veto, danger=danger, complete=complete, timed_out=timeout,
                      fault=self.fault.clone(), risks=risks, layout=self.layout.clone(), length=self.tick.clone(),
                      cleared=self.minimum.clone(), support=support, raw=raw,

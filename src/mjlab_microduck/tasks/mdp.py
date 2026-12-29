@@ -6858,7 +6858,8 @@ def straight_run_progress(env: ManagerBasedRlEnv, width_deg: float = 18.) -> tor
 
 
 def _straight_forward_command(term) -> torch.Tensor:
-    x, y, yaw = term.command.unbind(-1)
+    # A corrective yaw request must not switch off the original straight task.
+    x, y, yaw = getattr(term, "requested_twist", term.command).unbind(-1)
     return term.is_forward_env & (x >= .25) & (y.abs() < 1e-4) & (yaw.abs() < 1e-4)
 
 

@@ -16,13 +16,25 @@ from .policy import Avoidance, fingerprint
 
 STEPS = 24
 RECIPE = dict(steps=STEPS, gamma=.995, gae=.95, clip=.2, entropy=.005,
-              epochs=4, minibatches=4, lr=.0003, losses=WEIGHTS, version=3,
+              epochs=4, minibatches=4, lr=.0003, losses=WEIGHTS, version=4, decision_weight=.05,
               stages=[1, 3, 6, 8], check=100, consecutive=2, neutral_protocol_wait=True)
 
 
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def decision_loss(logits, allowed, measured_block):
+    """Predict stop vs total move mass only for decisions with direct evidence.
+
+    Protocol waits, settling, cancelled commands and stale frames carry no
+    label. The safety gate still has the final say on every physical step.
+    """
+    move = torch.logsumexp(logits[:, 1:], dim=-1) - logits[:, 0]
+    target = allowed.to(logits.dtype)
+    loss = torch.nn.functional.binary_cross_entropy_with_logits(move, target, reduction="none")
+    return torch.where(allowed | measured_block, loss, 0.).mean()
 
 
 def recipe_id():
@@ -119,12 +131,14 @@ class PPO:
                 pg = -torch.minimum(ratio*a, clipped*a).mean()
                 critic = (value-flat["target"][idx]).square().mean()
                 entropy = dist.entropy().mean()
-                loss = pg + .5*critic - RECIPE["entropy"]*entropy
+                evidence = decision_loss(logits, flat["allowed"][idx], flat["measured_block"][idx])
+                loss = (pg + .5*critic - RECIPE["entropy"]*entropy
+                        + RECIPE["decision_weight"]*evidence)
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 norm = torch.nn.utils.clip_grad_norm_(self.actor.parameters(), .8, error_if_nonfinite=True)
                 self.optimizer.step()
-                losses.append(torch.stack((pg.detach(), critic.detach(), entropy.detach(), norm)))
+                losses.append(torch.stack((pg.detach(), critic.detach(), entropy.detach(), norm, evidence.detach())))
         self.actor.norm.accumulate(flat["obs"])
         result = torch.stack(losses).mean(0)
         require(torch.isfinite(result).all() and torch.isfinite(self.actor.norm.var).all(),
@@ -141,7 +155,7 @@ class PPO:
         trace = {k: v.cpu() for k, v in data.items() if k in (
             "action", "log_prob", "proposal", "executed", "distance", "travel", "rejected",
             "danger", "done", "layout", "reward", "raw", "length", "profile", "support",
-            "pending", "allowed")}
+            "pending", "allowed", "measured_block", "launch_state")}
         obs = data["obs"].flatten(0, 1)
         take = torch.linspace(0, len(obs)-1, 128, device=obs.device).long()
         state = dict(iter=self.next-1, common_step_counter=self.next*STEPS, config=self.config,

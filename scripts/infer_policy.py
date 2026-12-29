@@ -273,6 +273,7 @@ class PolicyInference:
     skill_gate = None
     latency = None
     run_line = None
+    heading_feedback = None
     is_sitstand = False
     _sitstand_rise_ticks = 0
 
@@ -592,7 +593,19 @@ class PolicyInference:
                 print("[skills] simulation line tracking enabled (MuJoCo pose + mirrored inference)"
                       f" | include walk={self.run_line.include_walk}")
 
+    def enable_terrain_heading(self):
+        """Explicit paired simulation only. Keep all ordinary walkers unassisted."""
+        from mjlab_microduck.heading_feedback import DECIMATION as SAMPLES, DT, ForwardHeading
+
+        if (not self.new_cmd_obs or not self.use_projected_gravity or self.run_line is not None
+                or self.auto_recover or self.walking_session is None or DECIMATION != SAMPLES
+                or abs(self.model.opt.timestep - DT) > 1.e-9):
+            raise ValueError("Incompatible terrain heading simulation")
+        self.heading_feedback = ForwardHeading()
+
     def reset_skill_state(self):
+        if self.heading_feedback is not None:
+            self.heading_feedback.reset()
         if self.run_line is not None:
             self.run_line.reset()
         if self.skill_gate is not None:
@@ -1183,6 +1196,15 @@ class PolicyInference:
                 obs[-13:-10] = line.twist
         if self.latency is not None:
             obs = self.latency.observe(obs)
+        if self.heading_feedback is not None:
+            if self.current_policy == "walking" and self.ort_session is self.walking_session:
+                if self.run_line is not None or obs.shape != (61,):
+                    raise RuntimeError("Incompatible heading input")
+                # Preserve the caller's original intent, including in latency history.
+                obs = obs.copy()
+                obs[50] = self.heading_feedback.request(self.command[:3])
+            else:
+                self.heading_feedback.reset()
         if self.skill_gate is not None and (obs.shape != (61,) or not np.isfinite(obs).all()):
             raise ValueError("Invalid skill observation")
         if correction is not None:
@@ -1240,6 +1262,12 @@ class PolicyInference:
             if self.bam_ctrl is not None:
                 self.bam_ctrl.update()
             mujoco.mj_step(self.model, self.data)
+            if self.heading_feedback is not None:
+                gyro = self.model.sensor_adr[self.imu_ang_vel_id]
+                self.heading_feedback.sample(
+                    self.data.sensordata[gyro+1:gyro+3],
+                    self.data.xmat[self.trunk_base_id].reshape(3, 3)[2, 1:],
+                )
             if on_substep is not None:
                 on_substep(self.model, self.data)
         if self._run_stop is not None:

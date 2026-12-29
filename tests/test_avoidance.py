@@ -21,7 +21,7 @@ from mjlab_microduck.sim.tof import Tof
 def test_signature_and_immutable_lower():
     assert DIM == 982 and SIGNATURE["limits"] == [.20, .12, .30]
     assert len(SIGNATURE["frozen"]) == 3
-    assert SIGNATURE["proposal"] == "opening-offset-v3"
+    assert SIGNATURE["proposal"] == "opening-offset-v4"
     assert SIGNATURE["features"][-6:] == ["requested_forward_m_s:1", "measured_opening_rad:1",
             "first_launch:1", "gyro_yaw_rad:1", "drive_ticks:1", "rest_ticks:1"]
     assert SIGNATURE["output"] == ["vx_m_s", "vy_m_s", "yaw_rad_s"]
@@ -309,6 +309,8 @@ def test_restore_then_update_on_identical_rollout(tmp_path):
     obs = torch.randn(STEPS, 4, DIM)
     data = dict(obs=obs, action=torch.randint(4, (STEPS, 4)), log_prob=torch.full((STEPS, 4), -1.4),
                 advantage=torch.randn(STEPS, 4), target=torch.randn(STEPS, 4),
+                allowed=torch.arange(STEPS)[:, None].expand(-1, 4) % 3 == 1,
+                measured_block=torch.arange(STEPS)[:, None].expand(-1, 4) % 3 == 2,
                 physical=torch.randn(STEPS, 4, 61))
     p.update(data)
     path = tmp_path/"model_0.pt"
@@ -336,3 +338,36 @@ def test_restore_then_update_on_identical_rollout(tmp_path):
         torch.save(damaged, path)
         with pytest.raises(ValueError):
             resumed.restore(path, 0)
+
+
+def test_restart_uses_gyro_sign_only_after_a_straight_launch():
+    net = Avoidance()
+    x = torch.zeros(8, DIM)
+    x[:, -6] = .2
+    x[:, -5] = torch.tensor([0., 0., 0., 0., .71, -.71, 0., 0.])
+    x[:, -4] = torch.tensor([0., 0., 1., 0., 0., 0., 0., 0.])
+    x[:, -3] = torch.tensor([.23, -.23, .23, 0., .23, -.23, .23, .23])
+    x[:, -2] = torch.tensor([0., 13., 0., 1., 3., 7., 14., 8.])
+    actions = torch.ones(8, dtype=torch.long)
+    actions[-1] = 0
+    a = net.proposal(x, actions)
+    assert torch.equal(a[:, 1], torch.tensor([-.12, .12, .12, .12, .12, -.12, 0., 0.]))
+    assert not a[:6, 2].any() and a[6, 2] < 0 and not a[-1].any()
+    x[:, -6] = 0.
+    assert not net.proposal(x, actions).any()
+
+
+def test_decision_supervision_leaves_protocol_wait_and_offsets_alone():
+    from mjlab_microduck.avoidance.ppo import decision_loss
+
+    logits = torch.zeros(4, 4, requires_grad=True)
+    allowed = torch.tensor([True, False, False, False])
+    blocked = torch.tensor([False, True, False, False])
+    loss = decision_loss(logits, allowed, blocked)
+    assert loss.item() == pytest.approx((-math.log(.75)-math.log(.25))/4)
+    loss.backward()
+    g = logits.grad
+    assert g[0, 0] > 0 and g[1, 0] < 0
+    assert torch.equal(g[:, 1], g[:, 2]) and torch.equal(g[:, 2], g[:, 3])
+    assert not g[2:].any()
+    assert decision_loss(logits, allowed & False, blocked & False) == 0.

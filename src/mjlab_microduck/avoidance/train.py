@@ -127,6 +127,8 @@ def report(agent, data, loss, seconds, total, mean_dt):
                  blocked=int(data["rejected"].sum()), timed_out=int(data["timed_out"].sum()),
                  protocol_wait=int(data["pending"].sum()),
                  protocol_veto=int((data["pending"] & data["rejected"]).sum()),
+                 permit_labels=int(data["allowed"].sum()), block_labels=int(data["measured_block"].sum()),
+                 pending_ticks=int(data["pending"].sum()),
                  faults=int(data["fault"].sum()), advanced_m=scalar(data["distance"][-1]),
                  max_actual=float(data["executed"].abs().max()),
                  nonzero=int(data["executed"][:, :, 0].gt(0.).sum()),

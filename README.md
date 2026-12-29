@@ -17,7 +17,7 @@ outputs are absolute speed proposals in m/s, m/s and rad/s. They require the
 clearance, command-age and cancellation checks. Keep this model out of the
 61-input joint policy loader and hardware publisher.
 
-The third A1 run uses `opening-offset-v3`. A three-frame range vote supplies a
+The fourth A1 run uses `opening-offset-v4`. A three-frame range vote supplies a
 remembered opening angle. Two formerly unused command channels now hold that
 angle and the first-launch flag. The forward request remains at input index
 976. The four actions select an immediate stop or a calibrated approach with
@@ -25,7 +25,16 @@ zero, −0.03 or +0.03 rad adjustment to the turn magnitude. The release gate
 checks turn compatibility separately. An empty corridor uses the calibrated
 gyro correction. After 14 consecutive drive ticks and at least 0.55 rad of
 measured rotation towards the opening, forward speed is limited to 0.16 m/s.
-Both the proposal and the independent gate enforce this limit.
+Both the proposal and the independent gate enforce this limit. For the first
+14 ticks of a straight restart after a completed launch, both use the side
+opposite the sign of the integrated yaw. The initial transfer and confirmed
+openings retain their calibrated side. A zero proposal always stops.
+
+An auxiliary binary loss (weight 0.05) compares the stop logit to the total
+probability of the three moving choices. It uses current measured blockage
+and permission to move. Unresolved waits supply no label. A checkpoint
+stores the measured block, permission, pending waits and the pre-step
+launch state. The first and final receipts verify the actual side and vetoes.
 
 PPO samples one of four labels and uses its own log probability. Deterministic
 inference adds probabilities only for labels that currently give identical
@@ -155,6 +164,7 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | `Mjlab-Velocity-Sym-Rough-V15-MicroDuck` | groundcontact, ramps, low boards | v14 with the PPO mirror loss coefficient raised from 2.0 to 4.0. Both variants reuse v14 training and play environments. No action blending or data augmentation. |
 | `Mjlab-Velocity-Sym-Rough-V16-MicroDuck` | groundcontact, ramps, low boards | v15 plus training-only `forward_yaw_drift` (−0.5, 18°) on pure forward commands. Tracks net yaw since the command began, capped at one second of history. Both standard and backlash retain the v15 latency and play settings. |
 | `Mjlab-Velocity-Sym-Rough-V17-MicroDuck` | groundcontact, ramps, low boards | Replaces v16's rolling forward yaw cost with `forward_heading_error` (−0.5, 18°) against the heading at command onset. Reuses the post-reset reference in both variants. Keeps the side cost, commands and observations unchanged. |
+| `Mjlab-Velocity-Sym-Rough-V18-MicroDuck` | groundcontact, ramps, low boards | Integrates body gyro and projected vertical at 200 Hz on straight forward draws ≥0.25 m/s. Sends a bounded 50 Hz yaw-rate request after one tick, with a 0.10 rad deadband, gain 2 and 0.60 rad/s limit. Keeps v17 rewards on the original intent. Warm start from terrain v5 checkpoint 1500 with a fresh optimizer. |
 | `Mjlab-VelStand-{Flat,Rough}-MicroDuck` | flat/rough | Walking + fall recovery in one policy |
 | `Mjlab-StandUp-{Flat,Rough}-MicroDuck` | flat/rough | Stand up from face-down/face-up/sitting, then hold the stand + body-pose control |
 | `v6.11-FaceUpStand` | flat | Rear-tilt recovery from the original v6 checkpoint. Recovery time scores zero at 3 s, with quadratic early credit and increasing late cost. The longest uninterrupted stand earns up to 8 points over 5 s. |
@@ -185,6 +195,13 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | `Mjlab-RollerSlope-Flat-MicroDuck` | slope | Glide down slopes on rollers |
 | `Mjlab-RollerStandUp-Flat-MicroDuck` | flat | Stand up from the ground onto the wheels |
 | `Mjlab-Spin-Flat-MicroDuck` | flat | Fast spin in place on rollers |
+
+The v18 ONNX still consumes 61 observations and returns 14 joint actions.
+Heading feedback is separate simulation state. For paired simulation, call
+`PolicyInference.enable_terrain_heading()` before the first action, reset on a
+new command or episode, and run four 5 ms physics solves per inference.
+Use the workspace `review_terrain_heading.py` to compare against the raw walker.
+Keep the default raw evaluation and any hardware runtime unchanged.
 
 At deployment the runtime hot-swaps these policies (walk / recover / trick)
 behind a shared 61-dimensional observation contract, so any of them can take
