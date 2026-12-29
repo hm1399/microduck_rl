@@ -78,6 +78,8 @@ def verify_split(folder):
         require(current["course"] == a["course"], "Unexpected curriculum")
     require(not torch.equal(a["policy"]["actor.weight"], b["policy"]["actor.weight"]),
             "Actor parameters unchanged")
+    require(not torch.equal(a["policy"]["stop_odds.weight"], b["policy"]["stop_odds.weight"]),
+            "Stop odds did not update")
     diff = float((b["policy"]["actor.weight"] - resumed["policy"]["actor.weight"]).abs().max())
     return dict(indices=[a["iter"], d["iter"], resumed["iter"]],
                 optimizer_states=len(d["optimizer"]["state"]), next_from=d["iter"]+1,

@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import torch
 from mjlab_microduck.sim.tof import Tof
+from . import MAX_AGE, SIGNATURE, in_path
 
-MAX_AGE = 100  # ms, expiry is exclusive
 HALF = (.025, .85, .30)
 
 
@@ -67,6 +67,16 @@ def channels(mm, status, vertical, lateral):
     return torch.stack((torch.where(hit, mm/1000, 0.), hit, empty, vertical, lateral), 1)
 
 
+def approaching(frames, ages):
+    """Measured near-field returns can request a lower speed, never permission."""
+    metres, hit, empty, up, side = frames.unbind(2)
+    recent = (ages >= 0.) & (ages < SIGNATURE["approach_age_ms"] / 1000.)
+    close = ((hit == 1.) & (empty == 0.) & (metres >= .09)
+             & (metres <= SIGNATURE["approach_range_m"]) & (up.abs() < .14)
+             & (side.abs() <= 1.) & ((metres*side).abs() <= SIGNATURE["approach_half_width_m"]))
+    return (close.any(-1) & recent).any(-1)
+
+
 def vote(frame):
     distance, valid, empty, vertical, _ = frame.unbind(1)
     horizon = vertical.abs() < .14
@@ -86,11 +96,8 @@ def visibility(frame, waiting, route, watch):
     healthy = (covered & torch.isfinite(frame).all((1, 2))
                & ~((distance < .09) & valid.bool()).any(1)
                & (up.abs() <= 1.).all(1) & (sideways.abs() <= 1.).all(1))
-    forward = (1-up.square()-sideways.square()).clamp_min(0.).sqrt()
-    side = route[:, None].cos()*sideways - route[:, None].sin()*forward
-    width = torch.where(route == 0., .45, .225)
     close = valid.bool() & horizon & (distance <= torch.where(waiting, 1.2, 1.)[:, None])
-    blocked = (close & ((distance*side).abs() <= width[:, None])).any(1)
+    blocked = (close & in_path(distance, up, sideways, route[:, None])).any(1)
     # Use actual horizontal coverage of the entering edge before releasing a held task.
     projected = watch[:, None]*sideways
     visible = ((known & horizon & (projected <= .03)).any(1)

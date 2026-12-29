@@ -11,7 +11,7 @@ import torch
 from torch import nn
 
 from mjlab_microduck.skill_contract import check_session
-from . import BODIES, DIM, SHAPE, SIGNATURE, in_bend, launch_right
+from . import BODIES, DIM, LAUNCH_TICKS, MAX_AGE, SHAPE, SIGNATURE, in_bend, in_path, launch_right
 
 
 def fingerprint(module):
@@ -103,6 +103,30 @@ class Normalize(nn.Module):
         return ((x - self.mean) / (self.var + .0025).sqrt()).clamp(-6, 6)
 
 
+def corridor_features(x):
+    """Twelve binary measurements, independent of the scene, gate and PPO labels."""
+    frames = x[:, :960].reshape(-1, 3, 5, 64)
+    distance, hit, empty, up, side = frames.unbind(2)
+    valid = (hit == 1.) & (distance > 0.) & (distance <= 4.) & (empty == 0.)
+    known = valid | ((empty == 1.) & (distance == 0.) & (hit == 0.))
+    horizon = up.abs() < .14
+    covered = (known & horizon).reshape(-1, 3, 8, 8).any(2).all(2)
+    usable = (covered & torch.isfinite(frames).all(3).all(2)
+              & (up.abs() <= 1.).all(-1) & (side.abs() <= 1.).all(-1)
+              & ~(valid & (distance < .09)).any(-1))
+    # Previous frames are history, never independent authority to move.
+    ages = x[:, 960:963]
+    # A 15 Hz sensor delivers a frame every 65 or 70 ms. Never discard
+    # the third frame just because it is too old to be the current frame.
+    limits = x.new_tensor([MAX_AGE, MAX_AGE+70, MAX_AGE+140]) / 1000.
+    usable = usable & (ages >= 0.) & (ages < limits)
+    toward = valid & horizon & in_path(distance, up, side, x[:, -5, None, None])
+    near = (toward & (distance <= 1.)).any(-1)
+    buffer = (toward & (distance <= 1.2)).any(-1)
+    return torch.stack((usable & near, usable & buffer & ~near,
+                        usable & ~buffer, ~usable), dim=-1).flatten(1).to(x.dtype)
+
+
 class Avoidance(nn.Module):
     """Only range and body features are accepted. Class log probabilities refer to RAW choices."""
 
@@ -113,20 +137,26 @@ class Avoidance(nn.Module):
                                  nn.Conv2d(12, 12, 3, stride=2, padding=1), nn.ELU(), nn.Flatten())
         self.encoder = nn.Sequential(nn.Linear(12*4*4 + DIM-960, 96), nn.ELU(),
                                      nn.Linear(96, 64), nn.ELU())
-        self.actor = nn.Linear(64, 4)
+        self.actor = nn.Linear(64, 3)
+        self.stop_odds = nn.Linear(12, 1, bias=False)
         self.value = nn.Linear(64, 1)
         offset = SIGNATURE["adjustment_rad"]
         self.register_buffer("adjustment", torch.tensor([0., 0., -offset, offset]))
         nn.init.orthogonal_(self.actor.weight, gain=.02)
-        # Prefer the calibrated line initially, with trainable stop and offset logits.
+        # Learn the odds of stopping separately from the conditional approach.
+        # Initial odds use the newest measured frame only. All 12 weights train.
         with torch.no_grad():
-            self.actor.bias.copy_(torch.tensor([-3., .75, 0., 0.]))
+            self.actor.bias.copy_(torch.tensor([.75, 0., 0.]))
+            self.stop_odds.weight.zero_()
+            self.stop_odds.weight[0, :4] = torch.tensor([4., 2., -4., 4.])
 
     def evaluate(self, x):
         z = self.norm(x)
         image = z[:, :960].reshape(-1, SHAPE[0]*SHAPE[1], 8, 8)
         hidden = self.encoder(torch.cat((self.cnn(image), z[:, 960:]), -1))
-        return self.actor(hidden), self.value(hidden).squeeze(-1)
+        stop = self.stop_odds(corridor_features(x))
+        moves = self.actor(hidden).log_softmax(dim=-1)
+        return torch.cat((stop, moves), -1), self.value(hidden).squeeze(-1)
 
     def proposal(self, x, action):
         # The gate supplies a remembered, three-frame range vote and integrated gyro.
@@ -136,9 +166,10 @@ class Avoidance(nn.Module):
         arc = torch.where(delta.abs() > .095, .30 * delta.sign(), 0.)
         straight = torch.where(initial > .5, 0., (-1.5 * yaw).clamp(-.30, .30))
         steering = torch.where(route != 0., arc, straight)
-        start = x[:, -2] < 14
+        start = x[:, -2] < LAUNCH_TICKS
         side = torch.where(launch_right(route, initial > .5, yaw), -.12, .12)
         speed = torch.where(in_bend(route, yaw, x[:, -2]), SIGNATURE["bend_speed_m_s"], .20)
+        speed = torch.minimum(speed, x[:, -6].clamp_min(0.))
         proposal = torch.stack((speed, torch.where(start, side, 0.),
                                 torch.where(start, 0., steering)), -1)
         # An all-zero request is never converted into a movement or a lateral start.

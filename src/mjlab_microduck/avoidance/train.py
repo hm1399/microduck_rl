@@ -29,7 +29,11 @@ def prepare(env):
 
 TRACE_COLUMNS = ("held_ticks", "limit_ticks", "travel_m", "limit_m", "rest_ticks",
                  "arrived_before", "waiting", "yaw", "vx", "vy", "turn",
-                 "sent_vx", "sent_vy", "sent_turn", "distance", "min_clearance", "rejected")
+                 "sent_vx", "sent_vy", "sent_turn", "distance", "min_clearance", "rejected",
+                 "body_x", "body_y", "body_z", "world_vx", "world_vy", "world_vz",
+                 "omega_x", "omega_y", "omega_z", "both_feet", "step_travel_m",
+                 "lag_0", "lag_1", "lag_2", "lag_3", "gyro_delay", "gravity_delay",
+                 "walked_before", "interrupted_before", "requested_vx", "approach")
 
 
 def save_failure(path, agent, count, seed, events, inputs, history):
@@ -51,14 +55,22 @@ def save_failure(path, agent, count, seed, events, inputs, history):
 
 
 @torch.no_grad()
-def check_course(agent, count, seed, check_env, *, failure_path=None):
-    """Independent deterministic curriculum probe, exactly ten per profile and layout."""
-    width = RECIPE["stages"][agent.curriculum.stage]
+def check_course(agent, count, seed, check_env, *, failure_path=None, smoke_replay=False):
+    """Run the full incident suite once on the smoke GPU, without advancing its curriculum."""
+    if smoke_replay:
+        require(count == 5, "Unexpected smoke update")
+    stage = len(RECIPE["stages"])-1 if smoke_replay else agent.curriculum.stage
+    width = RECIPE["stages"][stage]
+    evaluation_seed = seed + 100000 + (900 if smoke_replay else count)
     device = agent.device
     with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device == "cuda" else []):
-        torch.manual_seed(seed+100000+count)
+        if smoke_replay and check_env is None:
+            # Update 900 reuses the plant built for the first check. Re-seed
+            # after construction so setup draws cannot offset the evaluation.
+            check_env = Course(160, device, seed+100000+RECIPE["check"], agent.lower)
+        torch.manual_seed(evaluation_seed)
         if check_env is None:
-            check_env = Course(160, device, seed+100000+count, agent.lower)
+            check_env = Course(160, device, evaluation_seed, agent.lower)
         e = check_env
         layout = (e.indices // 20) % width
         e.reset(e.indices, layouts=layout, clean=True)
@@ -81,7 +93,8 @@ def check_course(agent, count, seed, check_env, *, failure_path=None):
             if failure_path is not None:
                 first_input = torch.where((hit & ~unsafe)[:, None], previous, first_input)
                 history.append(torch.cat((s["braking"], proposal, s["executed"], s["distance"][:, None],
-                                          s["cleared"][:, None], s["rejected"][:, None]), dim=1))
+                                          s["cleared"][:, None], s["rejected"][:, None],
+                                          s["body_trace"]), dim=1))
             first[hit & ~unsafe] = tick
             causes |= active[:, None] & s["risks"]
             unsafe |= hit
@@ -90,8 +103,10 @@ def check_course(agent, count, seed, check_env, *, failure_path=None):
                 break
         require(not active.any(), "Missing end of evaluation")
         scores = successes[:width*20].reshape(width, 10, 2).sum(1).flatten().tolist()
-        print(f"[avoidance] development update={count} stage={agent.curriculum.stage} "
-              f"groups={scores} unsafe={int(unsafe.sum())}", flush=True)
+        title = (f"smoke_replay update={count} seed={evaluation_seed}" if smoke_replay
+                 else f"development update={count}")
+        print(f"[avoidance] {title} stage={stage} groups={scores} unsafe={int(unsafe.sum())}",
+              flush=True)
         if unsafe.any():
             names = ("body", "boundary", "clearance", "reset", "braking", "fault")
             events = []
@@ -106,10 +121,13 @@ def check_course(agent, count, seed, check_env, *, failure_path=None):
                 print("[avoidance] unsafe", json.dumps(event), flush=True)
             if failure_path is not None:
                 try:
-                    save_failure(failure_path, agent, count, seed+100000+count, events, first_input, history)
+                    save_failure(failure_path, agent, count, evaluation_seed, events, first_input, history)
                 except (OSError, RuntimeError) as exc:
                     print(f"[avoidance] diagnostic write failed: {type(exc).__name__}", flush=True)
-        agent.curriculum.record(count, scores, bool(unsafe.any()))
+        if smoke_replay:
+            require(not unsafe.any() and min(scores) >= 8, "Incident smoke replay failed")
+        else:
+            agent.curriculum.record(count, scores, bool(unsafe.any()))
         return check_env
 
 
@@ -206,6 +224,8 @@ def train(args, segment):
             require(not (data["danger"].any() or data["fault"].any()), "Smoke safety violation")
         loss = agent.update(data)
         require(agent.next == index+1, "Iteration discontinuity")
+        if total == 5 and agent.next == 5 and device == "cuda":
+            check_course(agent, agent.next, args.seed, None, failure_path=diagnostic, smoke_replay=True)
         if agent.next % RECIPE["check"] == 0:
             dev = check_course(agent, agent.next, args.seed, dev, failure_path=diagnostic)
             env.stages = agent.curriculum.stage

@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import torch
 
-from . import DIM, SHAPE, SIGNATURE, WEIGHTS, in_bend, launch_right
+from . import DIM, LAUNCH_TICKS, RESTART_SPEED, SHAPE, SIGNATURE, WEIGHTS, in_bend, launch_right
 from .body import Body
-from .sensors import HALF, MAX_AGE, cast, channels, panels, project, ray_grid, visibility, vote
+from .sensors import (HALF, MAX_AGE, approaching, cast, channels, panels, project, ray_grid,
+                      visibility, vote)
 
 PREPARE = 65
 HOLD = 100
@@ -36,6 +37,12 @@ def valid_proposal(proposal):
     return torch.isfinite(proposal).all(dim=1) & (stopped | moving)
 
 
+def requested_speed(active, interrupted, route, drive, approach):
+    """Slow a straight cruise on a recent nearby return or after an actual stop."""
+    slower = (interrupted | approach) & (route == 0.) & (drive >= LAUNCH_TICKS)
+    return torch.where(active, torch.where(slower, RESTART_SPEED, .20), 0.)
+
+
 def proposal_costs(proposal, veto, allowed, pending, sealed):
     """Keep every veto in the audit. Score only decisions the actor can influence."""
     return veto & ~pending, (proposal[:, 0] == 0) & allowed & ~sealed
@@ -51,7 +58,7 @@ def opening_compatible(route, yaw, drive, proposal):
     arc_ok = ((error.abs() >= .095 - offset - 1e-6) & (turn * error > 0.)
               & ((turn.abs() - .30).abs() <= 1e-6))
     speed_ok = ~in_bend(route, yaw, drive) | (proposal[:, 0] <= SIGNATURE["bend_speed_m_s"])
-    return speed_ok & ((route == 0.) | (drive < 14) | (proposal[:, 0] == 0.) | straight_ok | arc_ok)
+    return speed_ok & ((route == 0.) | (drive < LAUNCH_TICKS) | (proposal[:, 0] == 0.) | straight_ok | arc_ok)
 
 
 def select_layout(stage, draw):
@@ -77,7 +84,7 @@ class Course:
                      "held", "blocked", "freeze", "after", "last_clear", "receipt"):
             self.allocate(name, dtype=torch.long)
         for name in ("waiting", "fault", "arrived", "moved", "passed", "initial", "cancelled",
-                     "walked", "invalid", "route_seen", "gave_way", "resumed"):
+                     "walked", "interrupted", "approach", "invalid", "route_seen", "gave_way", "resumed"):
             self.allocate(name, dtype=torch.bool)
         for name in ("route", "watch", "look", "wall", "enter", "best", "start", "minimum",
                      "stop_dist", "furthest_stop", "turn_side"):
@@ -163,11 +170,13 @@ class Course:
         sensors = self.body.read()
         ages = ((self.tick[:, None]*20-self.clock)*.001).clamp(0., 1.)
         active = (self.tick >= 0) & ~self.arrived & ~self.fault & ~self.cancelled
-        self.request[:, 0] = torch.where(active, .20, 0.)
+        self.approach.copy_(approaching(self.frames, ages))
+        self.request[:, 0] = requested_speed(active, self.interrupted, self.route, self.drive,
+                                             self.approach)
         result = torch.cat((self.frames.flatten(1), ages, sensors[:, :6],
                             sensors[:, 6:20][:, self.body.head], self.previous, self.request[:, :1],
                             self.route[:, None], self.initial.float()[:, None], self.body.yaw[:, None],
-                            self.drive.float()[:, None].clamp_max(14.),
+                            self.drive.float()[:, None].clamp_max(LAUNCH_TICKS),
                             self.body.rest.float()[:, None].clamp_max(10.)), -1)
         if result.shape != (self.n, DIM):
             raise ValueError("Malformed observation")
@@ -215,12 +224,13 @@ class Course:
         # command. In this interval neither proposal can change the outcome.
         pending = eligible & ~allowed
         # A clear arc does not imply that driving straight through the panel is safe.
-        mismatch = allowed & ~opening_compatible(self.route, self.body.yaw, self.drive, proposed)
+        mismatch = allowed & (~opening_compatible(self.route, self.body.yaw, self.drive, proposed)
+                              | (proposed[:, 0] > self.request[:, 0]))
         self.fault |= mismatch
         cmd = torch.where((allowed & ~mismatch)[:, None], proposed, 0.)
         # A newly confirmed opening can be newer than the observation used
         # for this proposal. Recheck the side without converting a stop into motion.
-        launching = (self.drive < 14) & cmd[:, 0].gt(0.)
+        launching = (self.drive < LAUNCH_TICKS) & cmd[:, 0].gt(0.)
         start_side = torch.where(launch_right(self.route, self.initial, self.body.yaw), -.12, .12)
         cmd[:, 1] = torch.where(launching, start_side, 0.)
         cmd[:, 2] = torch.where(launching, 0., cmd[:, 2])
@@ -236,8 +246,11 @@ class Course:
             raise FloatingPointError("Invalid absolute velocity proposal")
         tw, blocked, ready, allowed, pending = self.gate(proposal)
         launch_state = torch.stack((self.route, self.initial, self.body.yaw, self.drive), -1)
+        speed_state = torch.stack((self.walked, self.interrupted, self.request[:, 0],
+                                   self.approach), -1)
         moving = tw[:, 0] > 0.
         stop = self.walked & ~moving
+        self.interrupted |= stop
         self.held.copy_(torch.where(stop, 1, torch.where(self.held > 0, self.held+1, 0)))
         self.held[moving] = 0
         self.stop_dist[stop] = 0.
@@ -257,7 +270,7 @@ class Course:
         self.moved |= moving
         self.walked.copy_(moving)
         self.drive.copy_(torch.where(moving, self.drive+1, 0))
-        self.initial &= self.drive < 14
+        self.initial &= self.drive < LAUNCH_TICKS
         self.stop_dist += torch.where(self.held > 0, self.travel, 0.)
         self.furthest_stop.copy_(torch.maximum(self.stop_dist, self.furthest_stop))
         planned_left = self.route > 0.
@@ -269,6 +282,12 @@ class Course:
             # Keep the pre-reset counters, including the tick that first reached rest.
             braking = torch.stack((self.held, tlim, self.stop_dist, dlim, self.body.rest,
                                    self.arrived, self.waiting, self.body.yaw), dim=1)
+            # Post-step physical state, never read by the upper model. Copy before auto-reset.
+            delayed = self.body.late & (self.body.ticks > 1)
+            effective_imu = self.body.imu & delayed[:, None]
+            body_trace = torch.cat((self.body.d.qpos[:, :3], self.body.d.qvel[:, :6],
+                                    support[:, None], self.travel[:, None], self.body.last_lags,
+                                    effective_imu, speed_state), dim=1)
         self.held[self.body.rest >= 10] = 0
         risks = torch.stack((impact, self.outside, self.closest <= .05, self.invalid, over,
                              self.fault), dim=1)
@@ -304,7 +323,7 @@ class Course:
         reward = raw @ self.weights
         self.previous.copy_(tw)
         stats = dict(executed=tw, visible=ready, waiting=self.waiting.clone(), pending=pending,
-                     allowed=allowed, measured_block=blocked, launch_state=launch_state,
+                     allowed=allowed, measured_block=blocked, launch_state=launch_state, speed_state=speed_state,
                      rejected=veto, danger=danger, complete=complete, timed_out=timeout,
                      fault=self.fault.clone(), risks=risks, layout=self.layout.clone(), length=self.tick.clone(),
                      cleared=self.minimum.clone(), support=support, raw=raw,
@@ -312,6 +331,7 @@ class Course:
                      physical=self.body.last_obs, profile=self.body.late)
         if audit:
             stats["braking"] = braking
+            stats["body_trace"] = body_trace
         if auto_reset and done.any():
             self.reset(done.nonzero().flatten())
         return self.observe(), reward, done, stats

@@ -17,11 +17,22 @@ outputs are absolute speed proposals in m/s, m/s and rad/s. They require the
 clearance, command-age and cancellation checks. Keep this model out of the
 61-input joint policy loader and hardware publisher.
 
-The fourth A1 run uses `opening-offset-v4`. A three-frame range vote supplies a
-remembered opening angle. Two formerly unused command channels now hold that
-angle and the first-launch flag. The forward request remains at input index
-976. The four actions select an immediate stop or a calibrated approach with
-zero, −0.03 or +0.03 rad adjustment to the turn magnitude. The release gate
+A1 revision five uses `opening-offset-v5`. A three-frame range vote supplies a
+remembered opening angle. The upper policy learns the odds of stopping from
+measurements in the current corridor. Each of the three frames contributes
+one of four states (occupied within 1 m, buffer up to 1.2 m, clear or unknown).
+Their age cutoffs are 100, 170 and 240 ms respectively. The full range image
+and feedback determine the conditional approach and value. The independent
+release gate still requires fresh measurements, visibility and permission.
+
+The forward request at input index 976 is zero when inactive and normally
+0.20 m/s when active. After 14 consecutive straight drive ticks, the request
+drops to 0.16 m/s for a recent horizontal hit within 1.20 m and 0.60 m of
+the path axis. Only the last three measurements younger than 240 ms count.
+The same limit applies to straight cruising after an actual movement and
+stop until episode reset. An initially denied launch does not count as a stop.
+The four actions select an immediate stop or a calibrated approach with zero,
+−0.03 or +0.03 rad adjustment to the turn magnitude. The release gate
 checks turn compatibility separately. An empty corridor uses the calibrated
 gyro correction. After 14 consecutive drive ticks and at least 0.55 rad of
 measured rotation towards the opening, forward speed is limited to 0.16 m/s.
@@ -34,7 +45,8 @@ An auxiliary binary loss (weight 0.05) compares the stop logit to the total
 probability of the three moving choices. It uses current measured blockage
 and permission to move. Unresolved waits supply no label. A checkpoint
 stores the measured block, permission, pending waits and the pre-step
-launch state. The first and final receipts verify the actual side and vetoes.
+launch, interruption and speed request. The first and final smoke receipts
+check the actual side, vetoes, restart speed and per-environment resets.
 
 PPO samples one of four labels and uses its own log probability. Deterministic
 inference adds probabilities only for labels that currently give identical
@@ -64,12 +76,21 @@ See [the observation and body contract](src/mjlab_microduck/avoidance/__init__.p
 optimizer, normalization, training step, curriculum and Torch random stream.
 Simulation starts again from a verified standing pose, so later trajectories may differ.
 
-An unsafe development check still terminates the run before publishing that
+The five-update GPU smoke also checks the incident development seed (100942
+for training seed 42) on 160 evaluation rows after update five. It keeps the
+64 training environments, performs no extra updates and leaves the curriculum
+unchanged. Each of the 16 groups needs at least eight completions out of ten
+with zero unsafe rows overall. A successful smoke cannot replace subsequent
+checks of the changing policy during training.
+
+An unsafe development check terminates the run before publishing that
 update as a checkpoint. The trainer tries to save `avoidance_failure.bin` next
 to the segment receipt (in the run directory for a standalone job). This
 diagnostic has the upper policy, the failing input and per-tick commands and
-braking measurements. It has no optimizer, cannot resume training and cannot
-be exported. Use the private segmented launcher to retain it on a failed run.
+braking measurements. It also records torso position and velocity, support
+throughout each control tick, travel, effective delays and request history.
+Those fields are for audit only. The diagnostic has no optimizer, cannot
+resume training and cannot be exported. Use the private segmented launcher to retain it on a failed run.
 
 <!-- HERO VIDEO — real robot montage: walking, standup, roulade, roller skating.
      Keep it short (~30 s) and real-robot-first: this is the "why should I care" shot. -->

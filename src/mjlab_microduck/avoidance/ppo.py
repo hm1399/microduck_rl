@@ -16,7 +16,7 @@ from .policy import Avoidance, fingerprint
 
 STEPS = 24
 RECIPE = dict(steps=STEPS, gamma=.995, gae=.95, clip=.2, entropy=.005,
-              epochs=4, minibatches=4, lr=.0003, losses=WEIGHTS, version=4, decision_weight=.05,
+              epochs=4, minibatches=4, lr=.0003, losses=WEIGHTS, version=5, decision_weight=.05,
               stages=[1, 3, 6, 8], check=100, consecutive=2, neutral_protocol_wait=True)
 
 
@@ -155,7 +155,7 @@ class PPO:
         trace = {k: v.cpu() for k, v in data.items() if k in (
             "action", "log_prob", "proposal", "executed", "distance", "travel", "rejected",
             "danger", "done", "layout", "reward", "raw", "length", "profile", "support",
-            "pending", "allowed", "measured_block", "launch_state")}
+            "pending", "allowed", "measured_block", "launch_state", "speed_state")}
         obs = data["obs"].flatten(0, 1)
         take = torch.linspace(0, len(obs)-1, 128, device=obs.device).long()
         state = dict(iter=self.next-1, common_step_counter=self.next*STEPS, config=self.config,

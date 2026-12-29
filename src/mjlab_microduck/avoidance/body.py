@@ -68,6 +68,7 @@ class Body:
         self.imu = torch.zeros((size, 2), dtype=torch.bool, device=device)
         self.ticks = torch.zeros_like(self.ids)
         self.rest = torch.zeros_like(self.ids)
+        self.last_lags = torch.zeros((size, DECIMATION), device=device, dtype=torch.long)
         self.yaw = torch.zeros(size, device=device)
         self.last_obs = torch.zeros((size, 61), device=device)
 
@@ -85,7 +86,7 @@ class Body:
         self.d.qpos[ids[:, None], self.qpos_ids] = self.home + noise
         self.d.qvel[ids] = 0.
         for field in (self.history, self.previous, self.last, self.imu, self.ticks,
-                      self.rest, self.yaw, self.last_obs):
+                      self.rest, self.yaw, self.last_obs, self.last_lags):
             field[ids] = 0
         e.sim.forward()
 
@@ -147,6 +148,7 @@ class Body:
             self.history[:, 0] = action
             lag = torch.randint(PHYSICS_LAG[0], PHYSICS_LAG[1]+1, (self.size,), device=self.device)
             lag = torch.where(self.late, torch.minimum(lag, DECIMATION*self.ticks+i), 0)
+            self.last_lags[:, i] = lag
             e.action_manager.process_action(self.history[self.ids, lag])
             e.action_manager.apply_action()
             e.scene.write_data_to_sim()

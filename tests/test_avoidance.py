@@ -9,19 +9,19 @@ import torch
 
 from mjlab_microduck.avoidance import DIM, SIGNATURE, WEIGHTS
 from mjlab_microduck.avoidance.environment import (
-    next_distance, opening_compatible, proposal_costs, select_layout, terms, valid_proposal,
+    next_distance, opening_compatible, proposal_costs, requested_speed, select_layout, terms, valid_proposal,
 )
-from mjlab_microduck.avoidance.policy import Avoidance, fingerprint
+from mjlab_microduck.avoidance.policy import Avoidance, corridor_features, fingerprint
 from mjlab_microduck.avoidance.ppo import Curriculum, PPO, STEPS, read_checkpoint, returns, seed_all
-from mjlab_microduck.avoidance.sensors import (HALF, cast, channels, panels, project, ray_grid,
-                                               visibility, vote)
+from mjlab_microduck.avoidance.sensors import (HALF, approaching, cast, channels, panels, project,
+                                               ray_grid, visibility, vote)
 from mjlab_microduck.sim.tof import Tof
 
 
 def test_signature_and_immutable_lower():
     assert DIM == 982 and SIGNATURE["limits"] == [.20, .12, .30]
     assert len(SIGNATURE["frozen"]) == 3
-    assert SIGNATURE["proposal"] == "opening-offset-v4"
+    assert SIGNATURE["proposal"] == "opening-offset-v5"
     assert SIGNATURE["features"][-6:] == ["requested_forward_m_s:1", "measured_opening_rad:1",
             "first_launch:1", "gyro_yaw_rad:1", "drive_ticks:1", "rest_ticks:1"]
     assert SIGNATURE["output"] == ["vx_m_s", "vy_m_s", "yaw_rad_s"]
@@ -126,19 +126,23 @@ def test_actual_command_probability_and_immediate_stop():
     x[1:, -2] = 14.
     x[1:4, -3] = torch.tensor([-.615, -.71, -.54])
     x[4, -6] = 0.
+    x[:, 128:192] = 1.
     x[5, 17] = float("nan")
     # During launch all three go labels are identical. At -.615 two vote
     # for a straight path and one for a turn. They must then compete separately.
     with torch.no_grad():
         net.actor.weight.zero_()
-        net.actor.bias.copy_(torch.tensor([.4, .18, .17, .25]).log())
+        net.stop_odds.weight.zero_()
+        net.stop_odds.weight[0, 2] = math.log(.4/.6)
+        net.actor.bias.copy_(torch.tensor([.18, .17, .25]).log())
         cmd = net(x)
         assert torch.equal(cmd[0], torch.tensor([.20, -.12, 0.]))
         assert not cmd[1].any()
         assert torch.equal(cmd[2], torch.tensor([.16, 0., 0.]))
         assert torch.equal(cmd[3], torch.tensor([.20, 0., -.30]))
         assert not cmd[4:].any()
-        net.actor.bias.copy_(torch.tensor([.6, .15, .15, .1]).log())
+        net.stop_odds.weight[0, 2] = math.log(.6/.4)
+        net.actor.bias.copy_(torch.tensor([.15, .15, .1]).log())
         assert not net(x[:5]).any()
         assert not net.proposal(x, torch.zeros(6, dtype=torch.long)).any()
 
@@ -184,11 +188,14 @@ def test_failure_trace_preserves_unsafe_input_before_reset(tmp_path, monkeypatch
     flags[:, 4] = bad
     measured = torch.zeros(160, 8)
     measured[3] = torch.tensor([39, 60, .0841, .08368, 2, 1, 0, .7])
+    physical = torch.zeros(160, 21)
+    physical[3, 10] = .00043
+    physical[3, 11:15] = torch.tensor([1, 4, 2, 3])
     def step(cmd, *, audit):
         assert audit
         return torch.zeros_like(inputs), None, torch.ones_like(bad), dict(
             complete=~bad, danger=bad, fault=~(ids >= 0), risks=flags,
-            braking=measured, executed=cmd, rejected=torch.zeros_like(bad),
+            braking=measured, body_trace=physical, executed=cmd, rejected=torch.zeros_like(bad),
             distance=ids.float(), cleared=ids.float())
     e = SimpleNamespace(indices=ids, body=SimpleNamespace(late=ids % 2 == 1),
                         reset=lambda *a, **kw: None, step=step)
@@ -206,6 +213,8 @@ def test_failure_trace_preserves_unsafe_input_before_reset(tmp_path, monkeypatch
     assert row["event"]["row"] == 3 and row["event"]["causes"] == ["braking"]
     assert row["trace"].shape == (1, len(state["columns"]))
     assert row["event"]["at_failure"]["travel_m"] > row["event"]["at_failure"]["limit_m"]
+    assert torch.equal(row["trace"][0, -21:], physical[3])
+    assert row["event"]["at_failure"]["lag_3"] == 3
     replay = Avoidance()
     replay.load_state_dict(state["actor"])
     assert fingerprint(replay) == fingerprint(agent.actor)
@@ -371,3 +380,118 @@ def test_decision_supervision_leaves_protocol_wait_and_offsets_alone():
     assert torch.equal(g[:, 1], g[:, 2]) and torch.equal(g[:, 2], g[:, 3])
     assert not g[2:].any()
     assert decision_loss(logits, allowed & False, blocked & False) == 0.
+
+
+def test_cues_are_measured_in_the_corridor_and_expire_per_frame():
+    x = torch.zeros(9, DIM)
+    frames = x[:, :960].view(-1, 3, 5, 64)
+    frames[:, :, 2] = 1.
+    # Single hit against a background of known empty returns.
+    frames[:, 0, :3, 4] = torch.tensor([.9, 1., 0.])
+    frames[1, 0, 4, 4] = .55  # sideways, out of the straight corridor
+    frames[2, 0, 3, 4] = -.3  # floor
+    frames[3, 0, 0, 4] = 1.19
+    frames[4, 0, :, 0::8] = 0.  # column missing
+    frames[5, 0, 0, 4] = .08  # too close to read
+    x[6, 960:963] = torch.tensor([.1, .17, .24])
+    x[7, 960:963] = torch.tensor([.099, .169, .239])
+    frames[8, 0, 4, 4] = float("nan")
+    features = corridor_features(x).reshape(-1, 3, 4)
+    assert (features.sum(-1) == 1.).all()
+    ids = features.argmax(-1)
+    assert ids[:, 0].tolist() == [0, 2, 2, 1, 3, 3, 3, 0, 3]
+    assert ids[6].tolist() == [3, 3, 3] and ids[7].tolist() == [0, 2, 2]
+    x[:, -6] = .20
+    assert (Avoidance()(x)[:, 0] > 0).tolist() == [False, True, True, False, False,
+                                                     False, False, False, False]
+
+
+@pytest.mark.parametrize("side", [-1., 1.])
+def test_opening_projection_and_learned_stop_gradient(side):
+    x = torch.zeros(2, DIM)
+    x[:, -5] = .71 * side
+    x[:, 128:192] = 1.
+    x[:, 0], x[:, 64], x[:, 128] = .90, 1., 0.
+    x[0, 256], x[1, 256] = math.sin(.71)*side, -math.sin(.71)*side
+    assert corridor_features(x)[:, :4].argmax(1).tolist() == [0, 2]
+    net = Avoidance()
+    logits, _ = net.evaluate(x)
+    p = logits.softmax(-1)[:, 0]
+    assert torch.allclose(p, torch.tensor([4., -4.]).sigmoid())
+    loss = -p[0].log() - (1.-p[1]).log()
+    loss.backward()
+    assert net.stop_odds.weight.grad[0, 0] < 0 < net.stop_odds.weight.grad[0, 2]
+    assert torch.allclose(net.actor.bias.grad, torch.zeros(3), atol=1e-6)
+
+
+def test_active_cruise_after_interruption_uses_the_existing_request_slot():
+    interrupted = torch.tensor([False, False, True, True, True, True, True])
+    active = torch.tensor([False, True, True, True, True, True, False])
+    route = torch.tensor([0., 0., 0., 0., .71, -.71, 0.])
+    drive = torch.tensor([0, 40, 13, 14, 30, 30, 30])
+    req = requested_speed(active, interrupted, route, drive, torch.zeros_like(active))
+    assert torch.equal(req, torch.tensor([0., .2, .2, .16, .2, .2, 0.]))
+    x = torch.zeros(len(req), DIM)
+    x[:, -6], x[:, -5], x[:, -2] = req, route, drive
+    net = Avoidance()
+    assert torch.equal(net.proposal(x, torch.ones_like(drive))[:, 0], req)
+    assert not net.proposal(x, torch.zeros_like(drive)).any()
+
+
+def test_approaching_an_edge_slows_cruise_without_granting_motion():
+    frames = torch.zeros(8, 3, 5, 64)
+    ages = torch.tensor([[.02, .09, .16]]).repeat(8, 1)
+    frames[:, 2, 0, 5] = 1.2
+    frames[:, 2, 1, 5] = 1.
+    frames[:, 2, 4, 5] = -.50  # exactly 60 cm to the right
+    frames[1, 2, 4, 5] = .501
+    frames[2, 2, 3, 5] = -.14
+    frames[3, 2, 2, 5] = 1.
+    frames[4, 2, 0, 5] = .08
+    frames[5, 2, 0, 5] = 1.201
+    ages[6, 2] = .240
+    frames[7, 2, 4, 5] = .49
+    near = approaching(frames, ages)
+    assert near.tolist() == [True, False, False, False, False, False, False, True]
+    active = torch.tensor([True, True, True, True, False])
+    route = torch.tensor([0., 0., .71, -.71, 0.])
+    age = torch.tensor([14, 13, 22, 22, 40])
+    speed = requested_speed(active, torch.zeros_like(active), route, age, near[0].expand(5))
+    assert torch.equal(speed, torch.tensor([.16, .2, .2, .2, 0.]))
+
+
+def test_smoke_replay_matches_incident_seed_and_leaves_training_alone(monkeypatch, capsys):
+    from mjlab_microduck.avoidance import train
+
+    ids = torch.arange(160)
+    first = torch.zeros_like(ids, dtype=torch.bool)
+    report = dict(complete=~first, danger=first.clone(), fault=first.clone(),
+                  risks=torch.zeros(160, 6, dtype=torch.bool))
+    draws = []
+    def reset(indices, *, layouts, clean):
+        assert clean and torch.equal(indices, ids) and torch.equal(layouts, ids // 20)
+        draws.append(torch.rand(3))
+    def build(size, device, seed, lower):
+        assert (size, device, seed, lower) == (160, "cpu", 100142, "fixed")
+        torch.rand(97)
+        return SimpleNamespace(indices=ids, body=SimpleNamespace(late=ids % 2 == 1),
+                               reset=reset, step=lambda _: (None, None, ~first, report))
+    monkeypatch.setattr(train, "Course", build)
+    monkeypatch.setattr(train, "prepare", lambda _: None)
+    agent = SimpleNamespace(device="cpu", actor=lambda _: None, lower="fixed", curriculum=Curriculum())
+    before = torch.get_rng_state()
+    env = train.check_course(agent, 5, 42, None, smoke_replay=True)
+    assert "smoke_replay update=5 seed=100942 stage=3" in capsys.readouterr().out
+    assert torch.equal(draws[0], torch.rand(3, generator=torch.Generator().manual_seed(100942)))
+    report["complete"][[1, 3, 5]] = False
+    with pytest.raises(ValueError, match="Incident smoke replay"):
+        train.check_course(agent, 5, 42, env, smoke_replay=True)
+    report["complete"].fill_(True)
+    report["complete"][125] = False
+    report["danger"][125] = True
+    report["risks"][125, 4] = True
+    with pytest.raises(ValueError, match="Incident smoke replay"):
+        train.check_course(agent, 5, 42, env, smoke_replay=True)
+    assert '"row": 125' in capsys.readouterr().out
+    assert agent.curriculum == Curriculum() and torch.equal(before, torch.get_rng_state())
+    assert all(torch.equal(draws[0], sample) for sample in draws)

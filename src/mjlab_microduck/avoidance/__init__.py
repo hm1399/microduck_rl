@@ -10,6 +10,9 @@ BODIES = {
     "standup-alldir-v3": "9d51ee0e433ed657b8b507bfe843403adea887b75f8a42040ee254db89a8a451",
 }
 SHAPE = (3, 5, 8, 8)  # newest first, channel, row, left to right
+RESTART_SPEED = .16
+LAUNCH_TICKS = 14
+MAX_AGE = 100  # measured frame expires at 100 ms
 FEATURES = ("frame_age_s:3", "gyro_rad_s:3", "projected_gravity:3", "head_joint_delta_rad:4",
             "previous_twist:3", "requested_forward_m_s:1", "measured_opening_rad:1",
             "first_launch:1", "gyro_yaw_rad:1", "drive_ticks:1", "rest_ticks:1")
@@ -17,10 +20,24 @@ DIM = 3 * 5 * 64 + sum(int(term.split(":")[1]) for term in FEATURES)
 SIGNATURE = dict(task=TASK, channels=["distance_m", "valid", "empty", "vertical", "lateral"],
                  layout="history,channels,rows,columns", frames=3, features=list(FEATURES),
                  observation=DIM, output=["vx_m_s", "vy_m_s", "yaw_rad_s"],
-                 limits=[.2, .12, .3], frequency=50, substeps=4, proposal="opening-offset-v4",
+                 limits=[.2, .12, .3], frequency=50, substeps=4, proposal="opening-offset-v5",
                  actions=["stop", "center", "inner", "outer"], adjustment_rad=.03,
                  selection="sum-identical-twists", bend_yaw_rad=.55, bend_speed_m_s=.16,
-                 safety="C2-flat-panels-v3", restart="gyro-after-straight", frozen=BODIES)
+                 safety="C2-flat-panels-v3", restart="gyro-after-straight", frozen=BODIES,
+                 restart_speed_m_s=RESTART_SPEED, launch_ticks=LAUNCH_TICKS,
+                 decision="learned-corridor-odds", frame_age_limit_ms=MAX_AGE,
+                 evidence=["near", "buffer", "clear", "unknown"],
+                 approach_half_width_m=.60, approach_range_m=1.20, approach_age_ms=240)
+
+
+def in_path(distance, vertical, lateral, route):
+    """Project measured rays on the current course. Route has a trailing singleton."""
+    import torch
+
+    forward = (1-vertical.square()-lateral.square()).clamp_min(0.).sqrt()
+    offset = route.cos()*lateral - route.sin()*forward
+    half_width = torch.where(route == 0., .45, .225)
+    return (distance*offset).abs() <= half_width
 
 
 def launch_right(route, initial, yaw):
@@ -30,4 +47,4 @@ def launch_right(route, initial, yaw):
 
 def in_bend(route, yaw, drive):
     """Use signed gyro progress, never proximity to the hidden exit."""
-    return (drive >= 14) & (route.sign()*yaw >= SIGNATURE["bend_yaw_rad"])
+    return (drive >= LAUNCH_TICKS) & (route.sign()*yaw >= SIGNATURE["bend_yaw_rad"])
