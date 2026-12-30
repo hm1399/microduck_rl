@@ -111,9 +111,9 @@ class RuleWaypointNavigator:
         local_map: LocalOccupancyMap,
         *,
         room_bounds: tuple[float, float, float, float] = (-2.0, 3.6, -2.6, 2.6),
-        inflation_radius_m: float = 0.24,
-        soft_buffer_m: float = 0.55,
-        lookahead_m: float = 0.60,
+        inflation_radius_m: float = 0.20,
+        soft_buffer_m: float = 0.42,
+        lookahead_m: float = 0.55,
         approach_standoff_m: float = 0.48,
         brake_trigger_m: float = 0.055,
         scan_yaw_rad: float = 0.58,
@@ -386,13 +386,21 @@ class RuleWaypointNavigator:
                 p = self.map.map_pose
                 assert self.map.goal_map is not None
                 g = self.map.goal_map
-                dist_goal = math.hypot(g.x - p.x, g.y - p.y)
+                dx_g, dy_g = g.x - p.x, g.y - p.y
+                dist_goal = math.hypot(dx_g, dy_g)
+                along_g = dx_g * math.cos(g.yaw) + dy_g * math.sin(g.yaw)
+                bearing = math.atan2(dy_g, dx_g)
+                bearing_err = wrap_angle(bearing - g.yaw)
 
-                if self.approach_reached and dist_goal <= self.approach_standoff_m + 0.15:
-                    bearing = math.atan2(g.y - p.y, g.x - p.x)
-                    lat_err = max(-0.40, min(0.40, wrap_angle(bearing - g.yaw)))
+                # Terminal heading-blend strictly inside forward approach cone.
+                if (
+                    self.approach_reached
+                    and dist_goal <= self.approach_standoff_m + 0.12
+                    and along_g > 0.04
+                    and abs(bearing_err) <= 0.45
+                ):
                     blend = min(1.0, max(0.0, (dist_goal - 0.05) / 0.16))
-                    desired_yaw = wrap_angle(g.yaw + lat_err * blend)
+                    desired_yaw = wrap_angle(g.yaw + bearing_err * blend)
                 else:
                     desired_yaw = math.atan2(wy - p.y, wx - p.x)
                 heading_err = wrap_angle(desired_yaw - p.yaw)
@@ -405,7 +413,13 @@ class RuleWaypointNavigator:
                         ZERO, ZERO, 0.0, False, range_reason, False, False, plan.status, plan.waypoint, False
                     )
 
-                vx = FROZEN_A1["restart_speed_m_s"] if (near or self.interrupted) else LIMITS[0]
+                # Use calibrated 0.16 m/s on sharp turns or final alignment for tighter R (~0.53 m).
+                tight_turn = abs(heading_err) > math.radians(15.0) or dist_goal <= 0.65
+                vx = (
+                    FROZEN_A1["restart_speed_m_s"]
+                    if (near or self.interrupted or tight_turn)
+                    else LIMITS[0]
+                )
                 if abs(heading_err) > math.radians(14.0):
                     yaw_rate = math.copysign(LIMITS[2], heading_err)
                 else:
