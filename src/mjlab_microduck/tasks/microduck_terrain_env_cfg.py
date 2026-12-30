@@ -642,3 +642,15 @@ def make_microduck_terrain_v18_env_cfg(play: bool = False):
 
 MicroduckTerrainV18RlCfg = deepcopy(MicroduckTerrainV17RlCfg)
 MicroduckTerrainV18RlCfg.experiment_name = MicroduckTerrainV18RlCfg.run_name = "microduck_terrain_walk_v18"
+
+
+def make_microduck_terrain_v19_env_cfg(play: bool = False):
+    """Keep v18 verbatim (200 Hz delayed IMU heading, v5-1500 warm start, 4x mirror loss); scale level_head_walking 2.0 -> 4.0."""
+    cfg = make_microduck_terrain_v18_env_cfg(play=play)
+    if not play:
+        cfg.rewards["level_head_walking"].weight = 4.0
+    return cfg
+
+
+MicroduckTerrainV19RlCfg = deepcopy(MicroduckTerrainV18RlCfg)
+MicroduckTerrainV19RlCfg.experiment_name = MicroduckTerrainV19RlCfg.run_name = "microduck_terrain_walk_v19"

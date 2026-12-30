@@ -37,9 +37,10 @@ V15 = "Mjlab-Velocity-Sym-Rough-V15-MicroDuck"
 V16 = "Mjlab-Velocity-Sym-Rough-V16-MicroDuck"
 V17 = "Mjlab-Velocity-Sym-Rough-V17-MicroDuck"
 V18 = "Mjlab-Velocity-Sym-Rough-V18-MicroDuck"
+V19 = "Mjlab-Velocity-Sym-Rough-V19-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -59,15 +60,15 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     assert record["task_id"] == task
     assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
     assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (
-        task in (V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18))
-    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task in (V14, V15, V16, V17, V18))
+        task in (V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19))
+    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task in (V14, V15, V16, V17, V18, V19))
     assert ("forward_yaw_drift" in cfg.env.rewards) == (task == V16)
-    assert ("forward_heading_error" in cfg.env.rewards) == (task in (V17, V18))
-    if task in (V15, V16, V17, V18):
+    assert ("forward_heading_error" in cfg.env.rewards) == (task in (V17, V18, V19))
+    if task in (V15, V16, V17, V18, V19):
         assert cfg.agent.algorithm.symmetry_cfg["mirror_loss_coeff"] == 4.0
-    if task in (V11, V12, V13, V14, V15, V16, V17, V18):
+    if task in (V11, V12, V13, V14, V15, V16, V17, V18, V19):
         assert cfg.env.commands["twist"].command_class is (
-            TerrainHeadingCommand if task == V18 else TerrainRecentLateralCommand)
+            TerrainHeadingCommand if task in (V18, V19) else TerrainRecentLateralCommand)
         assert cfg.env.rewards["lateral_walk_progress"].params["recent_weight"] == .5
         act, = cfg.env.scene.entities["robot"].articulation.actuators
         assert act.delay_update_period == (1000 if task == V12 else 200)
@@ -1202,3 +1203,27 @@ def test_heading_signal_uses_physical_steps_before_episode_end(capsys):
     assert result["samples"] == 360 and result["side_ended"] == 0
     assert result["side"] == result["lateral_walk_progress"] == 120
     assert result["invalid"] == 1 and result["forward_heading_error"] == 120
+
+
+def test_v19_changes_only_level_head_walking_weight_from_v18():
+    for backlash in (False, True):
+        task = lambda v: v.replace("-MicroDuck", "-Backlash-MicroDuck") if backlash else v
+        old_rl, new_rl = load_rl_cfg(task(V18)), load_rl_cfg(task(V19))
+        assert load_runner_cls(task(V19)) is MicroduckOnPolicyRunner
+        assert new_rl.experiment_name == new_rl.run_name == "microduck_terrain_walk_v19"
+        assert new_rl.algorithm.symmetry_cfg["mirror_loss_coeff"] == 4.0
+        for play in (False, True):
+            a, b = load_env_cfg(task(V18), play=play), load_env_cfg(task(V19), play=play)
+            assert a.rewards.keys() == b.rewards.keys()
+            assert a.commands["twist"].command_class is b.commands["twist"].command_class
+            for k in a.rewards:
+                if not play and k == "level_head_walking":
+                    assert a.rewards[k].weight == 2.0 and b.rewards[k].weight == 4.0
+                    assert a.rewards[k].params == b.rewards[k].params
+                else:
+                    assert a.rewards[k].weight == b.rewards[k].weight
+                    assert a.rewards[k].params == b.rewards[k].params
+            act_a, = a.scene.entities["robot"].articulation.actuators
+            act_b, = b.scene.entities["robot"].articulation.actuators
+            assert (act_a.delay_min_lag, act_a.delay_max_lag, act_a.delay_update_period) == (
+                act_b.delay_min_lag, act_b.delay_max_lag, act_b.delay_update_period)
