@@ -1,0 +1,171 @@
+"""Stage 3 X4 & T3 memory counterexamples, T4 stale-frame guard, and frozen Stage 2 N contract."""
+from __future__ import annotations
+
+import math
+
+import pytest
+
+from mjlab_microduck.navigation import BODIES, FROZEN_A1
+from mjlab_microduck.navigation.local_map import OCCUPIED, LocalOccupancyMap, Pose2D, Transform2D
+from mjlab_microduck.perception import FROZEN_N
+from mjlab_microduck.perception.explorer import compute_standoff_goal
+from mjlab_microduck.perception.tracker import Detection, TargetTracker
+
+
+def test_frozen_stage2_n_handoff_contract():
+    assert FROZEN_N["microduck_rl_commit"] == "0fb5276024c4f3c7955d79e11d3e7d8de16a151b"
+    assert FROZEN_N["holdout_score"] == "180/180"
+    assert FROZEN_N["holdout_danger"] == 0
+    assert FROZEN_N["frozen_a1"] == FROZEN_A1
+    assert FROZEN_N["frozen_bodies"] == BODIES
+
+
+def test_x4_t3_memory_counterexamples_transform_occlusion_out_of_fov_and_removed():
+    """Stationary transform shift creates 0 speed/travel/found; occluded & out-of-FOV keep hint;
+    removed in clear view decays confidence; none fabricate motion or found."""
+    tr = TargetTracker(target_category="sphere", target_color="red", target_signature="striped")
+    pose = Pose2D(0.0, 0.0, 0.0)
+    det = Detection("sphere", "red", "striped", 0.0, -0.10, 1.20, True, position_map_xy=(1.20, 0.0))
+
+    u1 = tr.update(
+        frame_number=1, captured_ms=65, now_ms=80,
+        robot_map=pose, head_yaw_rad=0.0, detections=[det],
+    )
+    assert u1.accepted and u1.matched_track is not None
+    tid = u1.matched_track.track_id
+    conf0 = tr.tracks[tid].confidence
+
+    # 1. Stationary map-to-odom correction -> zero fabricated speed, travel, or found!
+    ev = tr.apply_transform(Transform2D(0.25, -0.15, 0.12, version=1))
+    assert ev["delta_travel_m"] == 0.0
+    assert ev["fabricated_speed"] == 0.0
+    assert ev["found_triggered"] is False
+    assert tr.tracks[tid].velocity_xy == (0.0, 0.0)
+
+    # 2a. Occluded -> keeps old location as search_hint, preserves confidence.
+    u_occ = tr.update(
+        frame_number=2, captured_ms=130, now_ms=145,
+        robot_map=Transform2D(0.25, -0.15, 0.12, version=1).apply_pose(pose),
+        head_yaw_rad=0.0, detections=[], occluded=True, clear_sightline=False,
+    )
+    assert not u_occ.accepted
+    assert tr.tracks[tid].status == "search_hint"
+    assert tr.tracks[tid].confidence == pytest.approx(conf0)
+
+    # 2b. Out of FOV (head turned away by 1.2 rad) -> keeps search_hint, preserves confidence.
+    u_oof = tr.update(
+        frame_number=3, captured_ms=195, now_ms=210,
+        robot_map=Transform2D(0.25, -0.15, 0.12, version=1).apply_pose(pose),
+        head_yaw_rad=1.2, detections=[], occluded=False, clear_sightline=True,
+    )
+    assert not u_oof.accepted
+    assert tr.tracks[tid].status == "search_hint"
+    assert tr.tracks[tid].confidence == pytest.approx(conf0)
+
+    # 2c. Removed inside reliable clear FOV -> decays confidence sharply down to absent!
+    pose_t = Transform2D(0.25, -0.15, 0.12, version=1).apply_pose(pose)
+    for k in range(4, 7):
+        tr.update(
+            frame_number=k, captured_ms=k * 65, now_ms=k * 65 + 15,
+            robot_map=pose_t, head_yaw_rad=0.0, detections=[],
+            occluded=False, clear_sightline=True,
+        )
+    assert tr.tracks[tid].confidence < 0.25
+    assert tr.tracks[tid].status == "absent"
+
+
+def test_t3_ambiguous_crossing_refuses_to_guess_while_distinguishable_locks():
+    """Indistinguishable crossing triggers ambiguous/rebind; distinguishable signature locks right ball."""
+    # Ambiguous pair (same color + same signature "plain")
+    tr_amb = TargetTracker(target_category="sphere", target_color="red", target_signature="plain")
+    p = Pose2D(0.0, 0.0, 0.0)
+    d1 = Detection("sphere", "red", "plain", 0.25, -0.1, 1.1, True, (1.06, 0.27))
+    d2 = Detection("sphere", "red", "plain", -0.25, -0.1, 1.1, True, (1.06, -0.27))
+    u1 = tr_amb.update(frame_number=1, captured_ms=65, now_ms=80, robot_map=p, head_yaw_rad=0.0, detections=[d1, d2])
+    assert u1.accepted and not u1.ambiguous
+
+    # Crossing overlap (bearing separation < 10 deg)
+    c1 = Detection("sphere", "red", "plain", 0.02, -0.1, 1.1, True, (1.10, 0.02))
+    c2 = Detection("sphere", "red", "plain", -0.02, -0.1, 1.1, True, (1.10, -0.02))
+    u2 = tr_amb.update(frame_number=2, captured_ms=130, now_ms=145, robot_map=p, head_yaw_rad=0.0, detections=[c1, c2])
+    assert u2.ambiguous and u2.rebind_requested
+
+    # Only one remains after crossing -> MUST still refuse to guess!
+    after = Detection("sphere", "red", "plain", 0.10, -0.1, 1.1, True, (1.09, 0.11))
+    u3 = tr_amb.update(frame_number=3, captured_ms=195, now_ms=210, robot_map=p, head_yaw_rad=0.0, detections=[after])
+    assert u3.ambiguous and u3.rebind_requested and u3.bearing_rad is None
+
+    # Distinguishable pair (target_signature="striped" ignores closer "plain" distractor)
+    tr_ok = TargetTracker(target_category="sphere", target_color="red", target_signature="striped")
+    plain_near = Detection("sphere", "red", "plain", 0.0, -0.1, 0.8, True, (0.80, 0.0))
+    striped_far = Detection("sphere", "red", "striped", 0.2, -0.1, 1.3, True, (1.27, 0.26))
+    u_ok = tr_ok.update(
+        frame_number=1, captured_ms=65, now_ms=80, robot_map=p, head_yaw_rad=0.0,
+        detections=[plain_near, striped_far],
+    )
+    assert u_ok.accepted and not u_ok.ambiguous and u_ok.matched_track is not None
+    assert u_ok.matched_track.signature == "striped"
+    assert u_ok.matched_track.map_xy == pytest.approx((1.27, 0.26))
+
+
+def test_t4_duplicate_and_stale_frames_never_count_as_multiple_sightings():
+    """Three copies of the same frame count as 1 sighting; expired bearing clears after 200 ms."""
+    tr = TargetTracker(target_category="sphere", target_color="red")
+    p = Pose2D(0.0, 0.0, 0.0)
+    det = Detection("sphere", "red", "plain", 0.15, -0.1, 1.1, True, (1.08, 0.16))
+
+    u1 = tr.update(frame_number=1, captured_ms=65, now_ms=80, robot_map=p, head_yaw_rad=0.0, detections=[det])
+    assert u1.accepted and u1.matched_track.distinct_sightings == 1
+
+    # Two duplicate copies of frame 1 -> rejected, distinct_sightings stays 1!
+    for now in (120, 160):
+        ud = tr.update(frame_number=1, captured_ms=65, now_ms=now, robot_map=p, head_yaw_rad=0.0, detections=[det])
+        assert not ud.accepted and ud.reason == "duplicate_or_order"
+    assert tr.tracks[u1.matched_track.track_id].distinct_sightings == 1
+
+    # After >= 200 ms age -> stale bearing cleared; after 3000 ms -> target_lost=True!
+    u_exp = tr.update(frame_number=1, captured_ms=65, now_ms=280, robot_map=p, head_yaw_rad=0.0, detections=[det])
+    assert not u_exp.accepted and u_exp.bearing_rad is None
+    u_lost = tr.update(frame_number=1, captured_ms=65, now_ms=3400, robot_map=p, head_yaw_rad=0.0, detections=[det])
+    assert u_lost.target_lost
+
+
+def test_x5_out_of_bounds_and_forbidden_surface_refused():
+    mp = LocalOccupancyMap(resolution=0.05, bounds=(-2.0, 4.0, -2.5, 2.5))
+    mp.update_odometry(Pose2D(0.0, 0.0, 0.0), now_ms=0)
+    room = (-1.5, 2.5, -1.8, 1.8)
+
+    # Outside room bounds
+    g1, r1 = compute_standoff_goal((3.0, 0.0), Pose2D(0.0, 0.0, 0.0), mp, room_bounds=room)
+    assert g1 is None and r1 == "outside_region"
+
+    # Inside forbidden uncertified drop zone
+    g2, r2 = compute_standoff_goal(
+        (1.5, 0.0), Pose2D(0.0, 0.0, 0.0), mp, room_bounds=room, forbidden_zones=[(1.2, 2.0, -0.5, 0.5)]
+    )
+    assert g2 is None and r2 == "unreachable_surface"
+
+
+def test_standoff_ignores_target_own_surface_but_blocks_intervening_wall():
+    """Target sphere's own ToF hit at (ox, oy) must not block deg=0 standoff, while a wall must."""
+    lmap = LocalOccupancyMap(resolution=0.05, bounds=(-2.0, 3.5, -2.5, 2.5))
+    lmap.update_odometry(Pose2D(0.0, 0.0, 0.0), now_ms=0)
+    # Mark the target sphere's own front surface at (2.07, 0.0) OCCUPIED (8 cm before center 2.15).
+    c_surf = lmap.world_to_cell(2.07, 0.0)
+    assert c_surf is not None
+    lmap.grid[c_surf[1], c_surf[0]] = OCCUPIED
+    goal, reason = compute_standoff_goal(
+        (2.15, 0.0), Pose2D(0.0, 0.0, 0.0), lmap, room_bounds=(-1.6, 3.2, -2.2, 2.2)
+    )
+    assert reason == "ok" and goal is not None
+    assert abs(goal.x - 1.15) <= 0.05 and abs(goal.y) <= 0.05
+
+    # Now add a real wall at x=1.50 between standoff (1.15,0) and target (2.15,0) spanning the corridor.
+    for y_i in range(-16, 17):
+        cw = lmap.world_to_cell(1.50, y_i * 0.05)
+        if cw is not None:
+            lmap.grid[cw[1], cw[0]] = OCCUPIED
+    goal2, reason2 = compute_standoff_goal(
+        (2.15, 0.0), Pose2D(0.0, 0.0, 0.0), lmap, room_bounds=(-1.6, 3.2, -0.75, 0.75)
+    )
+    assert goal2 is None and reason2 == "behind_wall"
