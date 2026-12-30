@@ -78,9 +78,9 @@ def nearest_frontier_goal(
     local_map: LocalOccupancyMap,
     *,
     room_bounds: tuple[float, float, float, float],
-    inflation_radius_m: float = 0.24,
-    min_dist_m: float = 0.70,
-    room_margin_m: float = 0.58,
+    inflation_radius_m: float = 0.34,
+    min_dist_m: float = 0.85,
+    room_margin_m: float = 0.62,
     visited_goals: list[tuple[float, float]] = (),
 ) -> Pose2D | None:
     """Pick the nearest A*-reachable frontier cell (FREE adjacent to UNKNOWN) inside room_bounds."""
@@ -98,6 +98,9 @@ def nearest_frontier_goal(
         (xs[None, :] >= rxmin) & (xs[None, :] <= rxmax)
     )
     unk_in_room = (grid == UNKNOWN) & in_room
+    in_room_total = int(np.count_nonzero(in_room))
+    if in_room_total > 0 and (int(np.count_nonzero(unk_in_room)) / in_room_total) < 0.07:
+        return None
 
     def _collect(min_d: float, avoid_r: float) -> list[tuple[float, float, float, int, int]]:
         raw: list[tuple[float, float, float, int, int]] = []
@@ -120,6 +123,8 @@ def nearest_frontier_goal(
                 # NEVER counts UNKNOWN cells on the opposite side of an OCCUPIED wall.
                 wide_patch = unk_in_room[max(0, cy - 4) : min(ny, cy + 5), max(0, cx - 4) : min(nx, cx + 5)]
                 unk = int(np.count_nonzero(wide_patch))
+                if unk < 6:
+                    continue
                 vis = int(local_map.visited_counts[cy, cx])
                 heading_pen = abs(wrap_angle(math.atan2(wy - p.y, wx - p.x) - p.yaw))
                 coarse = d + 0.70 * vis + 0.25 * heading_pen - 0.03 * unk
@@ -142,16 +147,37 @@ def nearest_frontier_goal(
     for _, wx, wy, vis, unk in raw:
         if all(math.hypot(wx - px, wy - py) >= 0.30 for px, py, _, _ in picked):
             picked.append((wx, wy, vis, unk))
-        if len(picked) >= 12:
+        if len(picked) >= 24:
             break
+
+    def _nbv_gain(wx: float, wy: float) -> int:
+        """Count UNKNOWN in-room cells visible along 12 unobstructed 2D rays (<= 2.0 m) in LocalOccupancyMap."""
+        gain = 0
+        for k in range(12):
+            ang = k * (math.pi / 6.0)
+            ca, sa = math.cos(ang), math.sin(ang)
+            for s in range(2, 21):
+                rx = wx + (s * 0.10) * ca
+                ry = wy + (s * 0.10) * sa
+                if not (rxmin <= rx <= rxmax and rymin <= ry <= rymax):
+                    break
+                c = local_map.world_to_cell(rx, ry)
+                if c is None:
+                    break
+                val = grid[c[1], c[0]]
+                if val == OCCUPIED:
+                    break
+                if val == UNKNOWN:
+                    gain += 1
+        return gain
 
     best_score = float("inf")
     best_pose: Pose2D | None = None
     for wx, wy, vis, unk in picked:
         plan = local_map.plan(
             goal_xy=(wx, wy),
-            inflation_radius_m=0.20,
-            soft_buffer_m=0.40,
+            inflation_radius_m=0.25,
+            soft_buffer_m=0.44,
             allow_unknown=True,
             room_bounds=room_bounds,
         )
@@ -166,7 +192,8 @@ def nearest_frontier_goal(
         )
         nx_pt, ny_pt = plan.path[min(len(plan.path) - 1, 4)]
         dep_err = abs(wrap_angle(math.atan2(ny_pt - p.y, nx_pt - p.x) - p.yaw))
-        score = plan.path_length_m + 0.60 * vis + 0.25 * dep_err - 0.03 * unk
+        nbv = _nbv_gain(wx, wy)
+        score = plan.path_length_m + 0.60 * vis + 0.25 * dep_err - 0.035 * nbv
         if score < best_score:
             best_score = score
             best_pose = Pose2D(wx, wy, wrap_angle(arr_yaw))
@@ -266,6 +293,12 @@ class SearchExplorer:
         self.nav: RuleWaypointNavigator | None = None
         self._leg_start_ms = 0
         self._settling_intermediate = False
+        self._stall_anchor: tuple[float, float] | None = None
+        self._stall_ticks: int = 0
+        self._unstick_ticks: int = 0
+        self._unstick_sign: float = -1.0
+        self._yield_ticks: int = 0
+        self._edge_escape: bool = False
 
         # Pure frontier explore with no preset zones begins with a stationary initial head scan
         # to populate the local occupancy map before selecting the first reachable frontier.
@@ -280,10 +313,13 @@ class SearchExplorer:
         return RuleWaypointNavigator(
             self.map,
             room_bounds=self.room_bounds,
+            inflation_radius_m=0.25 if self.phase == "explore" else 0.20,
+            soft_buffer_m=0.45 if self.phase == "explore" else 0.42,
+            scan_yaw_rad=0.68 if self.phase == "explore" else 0.58,
             initial_scan=initial_scan,
         )
 
-    def _start_next_leg(self, *, initial_scan: bool, now_ms: int) -> bool:
+    def _start_next_leg(self, *, initial_scan: bool, now_ms: int, interior_bias: bool = False) -> bool:
         self._settling_intermediate = False
         self._leg_start_ms = int(now_ms)
         if self.phase == "explore":
@@ -294,8 +330,16 @@ class SearchExplorer:
                 fg = nearest_frontier_goal(
                     self.map,
                     room_bounds=self.room_bounds,
+                    room_margin_m=0.72 if interior_bias else 0.62,
                     visited_goals=self.visited_goals,
                 )
+                if fg is None and interior_bias:
+                    fg = nearest_frontier_goal(
+                        self.map,
+                        room_bounds=self.room_bounds,
+                        room_margin_m=0.62,
+                        visited_goals=self.visited_goals,
+                    )
             if fg is None:
                 self.phase = "done"
                 self.terminal_reason = "explored"
@@ -308,6 +352,15 @@ class SearchExplorer:
             self.zone_index += 1
             self.nav = self._make_nav(goal, initial_scan=initial_scan)
             return True
+        if self.task_mode == "find":
+            fg = nearest_frontier_goal(
+                self.map,
+                room_bounds=self.room_bounds,
+                visited_goals=self.visited_goals,
+            )
+            if fg is not None:
+                self.nav = self._make_nav(fg, initial_scan=initial_scan)
+                return True
         return False
 
     def step(
@@ -401,7 +454,16 @@ class SearchExplorer:
                 self.phase = "approach"
                 self._settling_intermediate = False
                 self._leg_start_ms = int(now_ms)
+                self._stall_anchor = None
+                self._stall_ticks = 0
+                self._unstick_ticks = 0
                 self.nav = self._make_nav(standoff, initial_scan=False)
+                p_cur = self.map.map_pose
+                d_cur = math.hypot(standoff.x - p_cur.x, standoff.y - p_cur.y)
+                if d_cur <= 0.65:
+                    b_cur = math.atan2(standoff.y - p_cur.y, standoff.x - p_cur.x) if d_cur > 0.08 else p_cur.yaw
+                    if abs(wrap_angle(b_cur - standoff.yaw)) <= math.radians(24.0):
+                        self.nav.approach_reached = True
 
         # Intermediate search/explore legs do NOT need +/-5 cm final docking precision;
         # once within observation radius (or frontier leg budget), smoothly halt, scan, and advance.
@@ -412,7 +474,13 @@ class SearchExplorer:
             dist_g = math.hypot(g.x - p.x, g.y - p.y)
             leg_ms = now_ms - self._leg_start_ms
             if self.phase == "explore":
-                if dist_g <= 0.34 or leg_ms >= 14000:
+                if gate_state == "yielding":
+                    self._yield_ticks += 1
+                else:
+                    self._yield_ticks = 0
+                if dist_g <= 0.34 or leg_ms >= 14000 or self._yield_ticks >= 90:
+                    self._yield_ticks = 0
+                    self._edge_escape = False
                     self._settling_intermediate = True
             elif self.task_mode == "find":
                 if (dist_g <= 0.24 and abs(wrap_angle(g.yaw - p.yaw)) <= 0.45) or leg_ms >= 16000:
@@ -425,7 +493,9 @@ class SearchExplorer:
             if rest_ticks >= 10:
                 self.visited_zones += 1
                 self.visited_goals.append((self.map.map_pose.x, self.map.map_pose.y))
-                if not self._start_next_leg(initial_scan=True, now_ms=now_ms):
+                esc = self._edge_escape
+                self._edge_escape = False
+                if not self._start_next_leg(initial_scan=(not esc), now_ms=now_ms, interior_bias=esc):
                     self.phase = "done" if self.phase == "explore" else "not_found"
                     self.terminal_reason = (
                         "explored" if self.phase == "done" else "checked_all_zones"
@@ -509,6 +579,103 @@ class SearchExplorer:
                 return ExploreTickOutput(
                     done_out, self.phase, self.terminal_reason, self.visited_zones, None
                 )
+
+        # Wall-aware smooth inward-arc boundary fence for explore (R = 0.533 m < 0.68 m buffer):
+        # curves back into the room without stopping, while NEVER steering into an OCCUPIED wall.
+        if (
+            self.phase == "explore"
+            and nav_out.clear
+            and not nav_out.reached
+            and not nav_out.blocked_confirmed
+            and self.nav.mode == "navigate"
+            and nav_out.a1_corrected[0] > 0.0
+        ):
+            rxmin, rxmax, rymin, rymax = self.room_bounds
+            p_b = self.map.map_pose
+            soft_outward = (
+                (p_b.x <= rxmin + 0.65 and math.cos(p_b.yaw) < -0.10)
+                or (p_b.x >= rxmax - 0.65 and math.cos(p_b.yaw) > 0.10)
+                or (p_b.y <= rymin + 0.65 and math.sin(p_b.yaw) < -0.10)
+                or (p_b.y >= rymax - 0.65 and math.sin(p_b.yaw) > 0.10)
+            )
+            if soft_outward and abs(nav_out.a1_corrected[1]) < 0.05:
+                cx_r, cy_r = 0.5 * (rxmin + rxmax), 0.5 * (rymin + rymax)
+                in_err = wrap_angle(math.atan2(cy_r - p_b.y, cx_r - p_b.x) - p_b.yaw)
+                pref = 1.0 if in_err >= 0.0 else -1.0
+                # Check 0.45 m turn arc in local_map against OCCUPIED cells (0.30 m radius).
+                def _arc_clear(sgn: float) -> bool:
+                    for dt in (0.6, 1.2, 1.8, 2.4):
+                        ang = p_b.yaw + sgn * 0.30 * dt
+                        px_a = p_b.x + 0.16 * dt * math.cos(p_b.yaw + 0.5 * sgn * 0.30 * dt)
+                        py_a = p_b.y + 0.16 * dt * math.sin(p_b.yaw + 0.5 * sgn * 0.30 * dt)
+                        c = self.map.world_to_cell(px_a, py_a)
+                        if c is None:
+                            return False
+                        ny_g, nx_g = self.map.grid.shape
+                        sub = self.map.grid[max(0, c[1]-6):min(ny_g, c[1]+7), max(0, c[0]-6):min(nx_g, c[0]+7)]
+                        if (sub == OCCUPIED).any():
+                            return False
+                    return True
+                chosen = pref if _arc_clear(pref) else (-pref if _arc_clear(-pref) else None)
+                if chosen is not None:
+                    arc_cmd = (0.16, 0.0, chosen * 0.30)
+                    nav_out = NavTickOutput(
+                        arc_cmd, arc_cmd, nav_out.head_yaw_cmd, nav_out.clear,
+                        nav_out.range_reason, nav_out.reached, nav_out.blocked_confirmed,
+                        nav_out.plan_status, nav_out.waypoint, nav_out.disagreement,
+                    )
+
+        # Ensure calibrated full-authority launch (0.20, +/-0.12, 0.0) breaks 3999 standing deadzone,
+        # and if odometry detects a zero-displacement stall (>=0.8s forward cmd, <2.5cm move) while
+        # A1 confirms clear corridor, emit one bounded 14-tick launch pulse (still gated by TaskGate).
+        if (
+            nav_out.clear
+            and not nav_out.reached
+            and not nav_out.blocked_confirmed
+            and self.nav.mode == "navigate"
+            and nav_out.a1_corrected[0] > 0.0
+        ):
+            vx, vy, wz = nav_out.a1_corrected
+            p_now = self.map.map_pose
+            if self._unstick_ticks > 0:
+                self._unstick_ticks -= 1
+                kick = (0.20, 0.12 * self._unstick_sign, 0.0)
+                nav_out = NavTickOutput(
+                    nav_out.nav_proposal, kick, nav_out.head_yaw_cmd, nav_out.clear,
+                    nav_out.range_reason, nav_out.reached, nav_out.blocked_confirmed,
+                    nav_out.plan_status, nav_out.waypoint, nav_out.disagreement,
+                )
+            elif abs(vy) >= 0.08 and vx < 0.20:
+                kick = (0.20, vy, 0.0)
+                nav_out = NavTickOutput(
+                    nav_out.nav_proposal, kick, nav_out.head_yaw_cmd, nav_out.clear,
+                    nav_out.range_reason, nav_out.reached, nav_out.blocked_confirmed,
+                    nav_out.plan_status, nav_out.waypoint, nav_out.disagreement,
+                )
+            else:
+                if self._stall_anchor is None:
+                    self._stall_anchor = (p_now.x, p_now.y)
+                    self._stall_ticks = 1
+                elif math.hypot(p_now.x - self._stall_anchor[0], p_now.y - self._stall_anchor[1]) >= 0.03:
+                    self._stall_anchor = (p_now.x, p_now.y)
+                    self._stall_ticks = 0
+                else:
+                    self._stall_ticks += 1
+                    if self._stall_ticks >= 35:
+                        self._stall_anchor = (p_now.x, p_now.y)
+                        self._stall_ticks = 0
+                        self._unstick_ticks = 14
+                        self._unstick_sign = -self._unstick_sign
+                        kick = (0.20, 0.12 * self._unstick_sign, 0.0)
+                        nav_out = NavTickOutput(
+                            nav_out.nav_proposal, kick, nav_out.head_yaw_cmd, nav_out.clear,
+                            nav_out.range_reason, nav_out.reached, nav_out.blocked_confirmed,
+                            nav_out.plan_status, nav_out.waypoint, nav_out.disagreement,
+                        )
+        else:
+            self._stall_anchor = None
+            self._stall_ticks = 0
+            self._unstick_ticks = 0
 
         ag = (
             (self.map.goal_map.x, self.map.goal_map.y, self.map.goal_map.yaw)
