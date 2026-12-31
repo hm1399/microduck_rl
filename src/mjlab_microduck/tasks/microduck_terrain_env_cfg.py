@@ -654,3 +654,77 @@ def make_microduck_terrain_v19_env_cfg(play: bool = False):
 
 MicroduckTerrainV19RlCfg = deepcopy(MicroduckTerrainV18RlCfg)
 MicroduckTerrainV19RlCfg.experiment_name = MicroduckTerrainV19RlCfg.run_name = "microduck_terrain_walk_v19"
+
+
+class TerrainCrossTrackCommand(TerrainHeadingCommand):
+    """Capture XY alongside v10's heading after forward(), including partial resets."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.start_xy = torch.zeros_like(self.vel_command_b[:, :2])
+
+    def _update_command(self):
+        pending = self._pending_heading.clone()
+        super()._update_command()
+        self.start_xy.copy_(torch.where(
+            pending[:, None], self.robot.data.root_link_pos_w[:, :2], self.start_xy,
+        ))
+
+
+@dataclass(kw_only=True)
+class TerrainCrossTrackCommandCfg(TerrainHeadingCommandCfg):
+    command_class = TerrainCrossTrackCommand
+
+
+_CROSS_WIDTH_M = .18
+_CROSS_WEIGHT = -.35
+
+
+def _cross_track_audit(env):
+    """Preserve the original heading metric and verify the new rate before reset."""
+    correction = _heading_audit(env)
+    term = env.command_manager.get_term("twist")
+    tick = term._ticks + 1
+    if tick <= 120:
+        manager = env.reward_manager
+        if tick == 1:
+            cfg = manager.get_term_cfg("forward_cross_track")
+            if cfg.weight != _CROSS_WEIGHT or cfg.params != {"width_m": _CROSS_WIDTH_M}:
+                raise ValueError("Unexpected terrain v20 cross-track configuration")
+            term._cross_idx = list(manager.active_terms).index("forward_cross_track")
+            term._cross_counts = torch.zeros(3, dtype=torch.long, device=env.device)
+        # mjlab records weight * cost here, independent of reward dt scaling.
+        value = manager._step_reward[:, term._cross_idx]
+        x, y, yaw = term.requested_twist.unbind(-1)
+        eligible = (term.is_forward_env & ~term.is_world_env & ~term.is_heading_env
+                    & ~term.is_standing_env & (x >= hold.MIN_SPEED) & (y == 0.) & (yaw == 0.))
+        left = torch.stack((-term.start_heading.sin(), term.start_heading.cos()), dim=1)
+        offset = term.robot.data.root_link_pos_w[:, :2] - term.start_xy
+        distance = (left * offset).sum(-1)
+        expected = _CROSS_WEIGHT * (1. - torch.exp(-(distance / _CROSS_WIDTH_M).square()))
+        wrong = (~torch.isfinite(value) | ~torch.isfinite(distance) | (eligible != term.active)
+                 | (value > 0.) | (value < _CROSS_WEIGHT - 1.e-7)
+                 | torch.where(eligible, ~torch.isclose(value, expected, atol=1.e-7), value != 0.))
+        term._cross_counts.add_(torch.stack((eligible, value != 0., wrong), dim=1).sum(0))
+        if tick == 120:
+            count, nonzero, invalid = term._cross_counts.tolist()
+            print(f"[terrain-v20] cross_track width_m={_CROSS_WIDTH_M} weight={_CROSS_WEIGHT}"
+                  f" samples={tick * env.num_envs} eligible={count} nonzero={nonzero} invalid={invalid}",
+                  flush=True)
+    return correction
+
+
+def make_microduck_terrain_v20_env_cfg(play: bool = False):
+    """Keep v19 and add one training-only cost for drifting off the requested line."""
+    cfg = make_microduck_terrain_v19_env_cfg(play=play)
+    if not play:
+        cfg.commands["twist"] = TerrainCrossTrackCommandCfg(**vars(cfg.commands["twist"]))
+        cfg.rewards["forward_cross_track"] = RewardTermCfg(
+            func=mdp.forward_cross_track, weight=_CROSS_WEIGHT, params={"width_m": _CROSS_WIDTH_M},
+        )
+        cfg.metrics["heading_correction_abs"].func = _cross_track_audit
+    return cfg
+
+
+MicroduckTerrainV20RlCfg = deepcopy(MicroduckTerrainV19RlCfg)
+MicroduckTerrainV20RlCfg.experiment_name = MicroduckTerrainV20RlCfg.run_name = "microduck_terrain_walk_v20"

@@ -12,7 +12,7 @@ from mjlab_microduck.tasks import MicroduckOnPolicyRunner
 from mjlab_microduck.robot.microduck_constants import get_backlash_spec, get_standup_spec, get_walk_spec
 from mjlab_microduck.tasks import mdp as terrain_mdp
 from mjlab_microduck.tasks.microduck_terrain_env_cfg import (
-    TerrainHeadingCommand, TerrainLateralCommand, TerrainLateralCommandCfg,
+    TerrainCrossTrackCommand, TerrainHeadingCommand, TerrainLateralCommand, TerrainLateralCommandCfg,
     TerrainRecentLateralCommand, TerrainSyncedLateralCommand,
     TerrainReverseCommand, TerrainReverseCommandCfg, TerrainStraightForwardCommandCfg,
     WalkStripCfg, make_microduck_terrain_env_cfg, set_terrain_v12_target_period,
@@ -38,9 +38,10 @@ V16 = "Mjlab-Velocity-Sym-Rough-V16-MicroDuck"
 V17 = "Mjlab-Velocity-Sym-Rough-V17-MicroDuck"
 V18 = "Mjlab-Velocity-Sym-Rough-V18-MicroDuck"
 V19 = "Mjlab-Velocity-Sym-Rough-V19-MicroDuck"
+V20 = "Mjlab-Velocity-Sym-Rough-V20-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -60,15 +61,16 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     assert record["task_id"] == task
     assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
     assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (
-        task in (V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19))
-    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task in (V14, V15, V16, V17, V18, V19))
+        task in (V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20))
+    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task in (V14, V15, V16, V17, V18, V19, V20))
     assert ("forward_yaw_drift" in cfg.env.rewards) == (task == V16)
-    assert ("forward_heading_error" in cfg.env.rewards) == (task in (V17, V18, V19))
-    if task in (V15, V16, V17, V18, V19):
+    assert ("forward_heading_error" in cfg.env.rewards) == (task in (V17, V18, V19, V20))
+    assert ("forward_cross_track" in cfg.env.rewards) == (task == V20)
+    if task in (V15, V16, V17, V18, V19, V20):
         assert cfg.agent.algorithm.symmetry_cfg["mirror_loss_coeff"] == 4.0
-    if task in (V11, V12, V13, V14, V15, V16, V17, V18, V19):
-        assert cfg.env.commands["twist"].command_class is (
-            TerrainHeadingCommand if task in (V18, V19) else TerrainRecentLateralCommand)
+    if task in (V11, V12, V13, V14, V15, V16, V17, V18, V19, V20):
+        expected = TerrainHeadingCommand if task in (V18, V19) else TerrainRecentLateralCommand
+        assert cfg.env.commands["twist"].command_class is (TerrainCrossTrackCommand if task == V20 else expected)
         assert cfg.env.rewards["lateral_walk_progress"].params["recent_weight"] == .5
         act, = cfg.env.scene.entities["robot"].articulation.actuators
         assert act.delay_update_period == (1000 if task == V12 else 200)
@@ -1227,3 +1229,130 @@ def test_v19_changes_only_level_head_walking_weight_from_v18():
             act_b, = b.scene.entities["robot"].articulation.actuators
             assert (act_a.delay_min_lag, act_a.delay_max_lag, act_a.delay_update_period) == (
                 act_b.delay_min_lag, act_b.delay_max_lag, act_b.delay_update_period)
+
+
+@pytest.mark.parametrize("backlash", [False, True])
+def test_v20_only_charges_cross_track_during_training(backlash):
+    from mjlab_microduck.tasks.microduck_terrain_env_cfg import _cross_track_audit
+
+    def task(name):
+        return name.replace("-MicroDuck", "-Backlash-MicroDuck") if backlash else name
+
+    old, new = (load_rl_cfg(task(v)) for v in (V19, V20))
+    assert load_runner_cls(task(V20)) is MicroduckOnPolicyRunner
+    assert new.run_name == new.experiment_name == "microduck_terrain_walk_v20"
+    old.run_name = old.experiment_name = new.run_name
+    assert old == new
+    for play in (False, True):
+        a, b = (load_env_cfg(task(v), play=play) for v in (V19, V20))
+        assert a.observations == b.observations and a.terminations == b.terminations
+        assert a.scene.terrain.terrain_generator == b.scene.terrain.terrain_generator
+        robot = b.scene.entities["robot"]
+        assert robot.spec_fn is (get_backlash_spec if backlash else get_standup_spec)
+        assert robot.articulation.actuators == a.scene.entities["robot"].articulation.actuators
+        if not play:
+            assert b.commands["twist"].command_class is TerrainCrossTrackCommand
+            assert vars(b.commands.pop("twist")) == vars(a.commands.pop("twist"))
+            cost = b.rewards.pop("forward_cross_track")
+            assert cost.func is terrain_mdp.forward_cross_track
+            assert cost.weight == -.35 and cost.params == {"width_m": .18}
+            assert b.metrics["heading_correction_abs"].func is _cross_track_audit
+            assert not b.metrics.pop("heading_correction_abs").per_substep
+            a.metrics.pop("heading_correction_abs")
+        assert a.commands == b.commands and a.metrics == b.metrics
+        assert a.rewards == b.rewards and "forward_cross_track" not in a.rewards
+
+
+@pytest.fixture
+def cross_track_env(monkeypatch):
+    n = 12
+    robot = SimpleNamespace(data=SimpleNamespace(root_link_pos_w=torch.zeros(n, 3),
+                                                 heading_w=torch.zeros(n)))
+
+    def init(self, cfg, env):
+        self._env = env
+        self.robot = robot
+        self.start_heading = torch.zeros(n)
+        self._pending_heading = torch.zeros(n, dtype=torch.bool)
+        self.vel_command_b = torch.tensor([[.3, 0., 0.]] * n)
+        self.vel_command_b[2:8] = torch.tensor([[.25, 0., 0.], [.2, 0., 0.], [0., 0., 0.],
+                                               [-.3, 0., 0.], [.3, .01, 0.], [.3, 0., .01]])
+        self.is_standing_env = torch.arange(n) == 8
+        self.is_world_env = torch.arange(n) == 9
+        self.is_heading_env = torch.arange(n) == 10
+        self.is_forward_env = torch.arange(n) != 11
+
+    monkeypatch.setattr(TerrainSyncedLateralCommand, "__init__", init)
+    monkeypatch.setattr(TerrainLateralCommand, "_update_command", lambda self: None)
+    model = SimpleNamespace(sensor=lambda name: SimpleNamespace(adr=[0]),
+                            body=lambda name: SimpleNamespace(id=0))
+    env = SimpleNamespace(sim=SimpleNamespace(mj_model=model), physics_dt=.005, step_dt=.02,
+                          cfg=SimpleNamespace(decimation=4), device="cpu", num_envs=n,
+                          scene={"robot": robot}, reset_buf=torch.zeros(n, dtype=torch.bool))
+    term = TerrainCrossTrackCommand(None, env)
+    env.command_manager = SimpleNamespace(get_term=lambda _: term)
+    term._on_new_twist(torch.arange(n))
+    robot.data.root_link_pos_w[:, :2] = torch.tensor([1., -2.])
+    robot.data.heading_w[2] = torch.pi/2
+    term._update_command()
+    return env, term, robot.data
+
+
+def test_v20_cross_track_is_command_relative_and_reset_is_local(cross_track_env):
+    env, term, data = cross_track_env
+    fn = terrain_mdp.forward_cross_track
+    assert term.active.tolist() == [True]*3 + [False]*9
+    assert not fn(env).any()
+    data.root_link_pos_w[:, 1] += .18
+    data.root_link_pos_w[1, 1] -= .36
+    data.root_link_pos_w[0, 0] += 1.5
+    data.root_link_pos_w[2, 0] += .18
+    data.heading_w.fill_(1.)  # Turning now cannot rotate the reference.
+    term.delayed[1] = .5
+    term._samples = 4
+    term._update_command()
+    assert term.command[1, 2] < 0 and term.requested_twist[1, 2] == 0
+    cost = fn(env)
+    torch.testing.assert_close(cost[:3], torch.full_like(cost[:3], 1.-np.exp(-1.)))
+    assert not cost[3:].any() and torch.equal(cost, fn(env))
+    term._on_new_twist(torch.tensor([1]))
+    assert torch.equal(cost, fn(env))
+    data.root_link_pos_w[1, :2] = torch.tensor([-4., 3.])
+    data.heading_w[1] = -.7
+    term._update_command()  # Refreshed pose on a same-speed replacement.
+    assert term.start_heading[1] == pytest.approx(-.7)
+    assert torch.equal(term.start_xy[1], data.root_link_pos_w[1, :2])
+    cost[1] = 0.
+    assert torch.equal(fn(env), cost)
+    data.root_link_pos_w[0, 1] = float("nan")
+    data.root_link_pos_w[1, 0] = float("inf")
+    term.start_heading[2] = float("nan")
+    assert fn(env).tolist() == [1.]*3 + [0.]*9
+    for width in (0., -1., float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="cross-track"):
+            fn(env, width)
+
+
+def test_v20_proof_observes_actual_weighted_values_once(cross_track_env, capsys):
+    from mjlab_microduck.tasks.microduck_terrain_env_cfg import _cross_track_audit, _V18_REWARDS
+    env, term, data = cross_track_env
+    data.root_link_pos_w[:, 1] += .18
+    data.root_link_pos_w[2, 0] -= .18
+    names = ("forward_cross_track", *_V18_REWARDS)
+    table = torch.zeros(env.num_envs, len(names))
+    table[:, 0] = -.35 * terrain_mdp.forward_cross_track(env)
+    cfg = load_env_cfg(V20).rewards["forward_cross_track"]
+    env.reward_manager = SimpleNamespace(active_terms=names, _step_reward=table, get_term_cfg=lambda _: cfg)
+    for tick in range(121):
+        term._ticks = tick
+        if tick == 119:
+            table[:5, 0] = torch.tensor([.01, -.36, -.01, -.04, float("nan")])
+        assert torch.equal(_cross_track_audit(env), term.correction.abs())
+    old, proof = capsys.readouterr().out.splitlines()
+    assert old.startswith("[terrain-v18] step_rewards ")
+    assert proof == ("[terrain-v20] cross_track width_m=0.18 weight=-0.35 samples=1440"
+                     " eligible=360 nonzero=362 invalid=5")
+    term._ticks = 0
+    cfg.weight = .35
+    with pytest.raises(ValueError, match="cross-track configuration"):
+        _cross_track_audit(env)

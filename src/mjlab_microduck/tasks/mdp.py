@@ -6916,6 +6916,23 @@ def forward_yaw_drift(
     return _yaw_cost(env, reference, width_deg, active)
 
 
+def forward_cross_track(env: ManagerBasedRlEnv, width_m: float = .18) -> torch.Tensor:
+    """Bounded distance cost from the line fixed at the start of a forward request.
+
+    Only the reward sees the world position. The heading controller's active
+    mask follows the original request even while IMU feedback corrects yaw.
+    A stop in the middle of a live request must not erase accumulated drift.
+    """
+    if not math.isfinite(width_m) or width_m <= 0.:
+        raise ValueError("Invalid cross-track width")
+    term = env.command_manager.get_term("twist")
+    xy = env.scene[_DEFAULT_ASSET_CFG.name].data.root_link_pos_w[:, :2]
+    dx, dy = (xy - term.start_xy).unbind(-1)
+    across = dy * term.start_heading.cos() - dx * term.start_heading.sin()
+    cost = -torch.expm1(-(across / width_m).square())
+    return torch.where(term.active, cost.nan_to_num(nan=1.), 0.)
+
+
 def lateral_yaw_drift(env: ManagerBasedRlEnv, width_deg: float = 24.) -> torch.Tensor:
     """Bounded cost of net turning over the last second of a side command.
 
