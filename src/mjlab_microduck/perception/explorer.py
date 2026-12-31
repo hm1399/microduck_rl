@@ -176,8 +176,8 @@ def nearest_frontier_goal(
     for wx, wy, vis, unk in picked:
         plan = local_map.plan(
             goal_xy=(wx, wy),
-            inflation_radius_m=0.25,
-            soft_buffer_m=0.44,
+            inflation_radius_m=0.29,
+            soft_buffer_m=0.48,
             allow_unknown=True,
             room_bounds=room_bounds,
         )
@@ -299,6 +299,8 @@ class SearchExplorer:
         self._unstick_sign: float = -1.0
         self._yield_ticks: int = 0
         self._edge_escape: bool = False
+        self._realign_attempts: int = 0
+        self._pending_standoff: Pose2D | None = None
 
         # Pure frontier explore with no preset zones begins with a stationary initial head scan
         # to populate the local occupancy map before selecting the first reachable frontier.
@@ -313,8 +315,8 @@ class SearchExplorer:
         return RuleWaypointNavigator(
             self.map,
             room_bounds=self.room_bounds,
-            inflation_radius_m=0.25 if self.phase == "explore" else 0.20,
-            soft_buffer_m=0.45 if self.phase == "explore" else 0.42,
+            inflation_radius_m=0.29 if self.phase == "explore" else 0.20,
+            soft_buffer_m=0.50 if self.phase == "explore" else 0.42,
             scan_yaw_rad=0.68 if self.phase == "explore" else 0.58,
             initial_scan=initial_scan,
         )
@@ -451,6 +453,7 @@ class SearchExplorer:
                         zero_out, "restricted", reason, self.visited_zones, None
                     )
                 self.found_obj_xy = obj_xy
+                self._pending_standoff = standoff
                 self.phase = "approach"
                 self._settling_intermediate = False
                 self._leg_start_ms = int(now_ms)
@@ -462,7 +465,10 @@ class SearchExplorer:
                 d_cur = math.hypot(standoff.x - p_cur.x, standoff.y - p_cur.y)
                 if d_cur <= 0.65:
                     b_cur = math.atan2(standoff.y - p_cur.y, standoff.x - p_cur.x) if d_cur > 0.08 else p_cur.yaw
-                    if abs(wrap_angle(b_cur - standoff.yaw)) <= math.radians(24.0):
+                    if (
+                        abs(wrap_angle(b_cur - standoff.yaw)) <= math.radians(24.0)
+                        and abs(wrap_angle(p_cur.yaw - standoff.yaw)) <= math.radians(20.0)
+                    ):
                         self.nav.approach_reached = True
 
         # Intermediate search/explore legs do NOT need +/-5 cm final docking precision;
@@ -482,6 +488,9 @@ class SearchExplorer:
                     self._yield_ticks = 0
                     self._edge_escape = False
                     self._settling_intermediate = True
+            elif self.phase == "realign":
+                if dist_g <= 0.28 or leg_ms >= 14000:
+                    self._settling_intermediate = True
             elif self.task_mode == "find":
                 if (dist_g <= 0.24 and abs(wrap_angle(g.yaw - p.yaw)) <= 0.45) or leg_ms >= 16000:
                     self._settling_intermediate = True
@@ -491,6 +500,19 @@ class SearchExplorer:
 
         if self._settling_intermediate:
             if rest_ticks >= 10:
+                if self.phase == "realign" and self._pending_standoff is not None:
+                    self.phase = "approach"
+                    self._settling_intermediate = False
+                    self._leg_start_ms = int(now_ms)
+                    self._stall_anchor = None
+                    self._stall_ticks = 0
+                    self._unstick_ticks = 0
+                    self.nav = self._make_nav(self._pending_standoff, initial_scan=False)
+                    masked = NavTickOutput(
+                        ZERO, ZERO, 0.0, True, "visible", False, False, "ok", None, False
+                    )
+                    ag = (self._pending_standoff.x, self._pending_standoff.y, self._pending_standoff.yaw)
+                    return ExploreTickOutput(masked, self.phase, self.terminal_reason, self.visited_zones, ag)
                 self.visited_zones += 1
                 self.visited_goals.append((self.map.map_pose.x, self.map.map_pose.y))
                 esc = self._edge_escape
@@ -528,6 +550,67 @@ class SearchExplorer:
         # Intermediate legs MUST NOT pass reached=True to TaskGate (which would permanently close the task!).
         if nav_out.reached:
             if is_final_leg:
+                need_realign = False
+                if (
+                    self.found_obj_xy is not None
+                    and self._pending_standoff is not None
+                    and self._realign_attempts < 1
+                    and now_ms < 42000
+                ):
+                    p_f = self.map.map_pose
+                    ox_f, oy_f = self.found_obj_xy
+                    des_yaw = math.atan2(oy_f - p_f.y, ox_f - p_f.x)
+                    f_err_deg = abs(math.degrees(wrap_angle(p_f.yaw - des_yaw)))
+                    if f_err_deg > 8.5:
+                        need_realign = True
+                if need_realign:
+                    if rest_ticks >= 10 and self._pending_standoff is not None:
+                        st_g = self._pending_standoff
+                        pre_pose: Pose2D | None = None
+                        for d_off in (0.0, 20.0, -20.0, 40.0, -40.0):
+                            ang_b = st_g.yaw + math.pi + math.radians(d_off)
+                            px_r = st_g.x + 0.85 * math.cos(ang_b)
+                            py_r = st_g.y + 0.85 * math.sin(ang_b)
+                            if not _in_box(px_r, py_r, self.room_bounds, margin=0.35):
+                                continue
+                            c_r = self.map.world_to_cell(px_r, py_r)
+                            if c_r is None or self.map.grid[c_r[1], c_r[0]] == OCCUPIED:
+                                continue
+                            pl_r = self.map.plan(
+                                goal_xy=(px_r, py_r),
+                                inflation_radius_m=0.22,
+                                soft_buffer_m=0.42,
+                                allow_unknown=True,
+                                room_bounds=self.room_bounds,
+                            )
+                            if pl_r.status not in ("blocked", "route_unavailable"):
+                                pre_pose = Pose2D(px_r, py_r, st_g.yaw)
+                                break
+                        self._realign_attempts += 1
+                        if pre_pose is not None:
+                            self.phase = "realign"
+                            self._settling_intermediate = False
+                            self._leg_start_ms = int(now_ms)
+                            self._stall_anchor = None
+                            self._stall_ticks = 0
+                            self._unstick_ticks = 0
+                            self.nav = self._make_nav(pre_pose, initial_scan=False)
+                        else:
+                            self.phase = "found"
+                            self.terminal_reason = "found_target"
+                            return ExploreTickOutput(
+                                nav_out, self.phase, self.terminal_reason, self.visited_zones, None
+                            )
+                    masked = NavTickOutput(
+                        ZERO, ZERO, 0.0, nav_out.clear, nav_out.range_reason,
+                        False, False, "ok", None, False,
+                    )
+                    ag = (
+                        (self.map.goal_map.x, self.map.goal_map.y, self.map.goal_map.yaw)
+                        if self.map.goal_map
+                        else None
+                    )
+                    return ExploreTickOutput(masked, self.phase, self.terminal_reason, self.visited_zones, ag)
                 if rest_ticks >= 10:
                     self.phase = "found"
                     self.terminal_reason = "found_target"
@@ -535,6 +618,16 @@ class SearchExplorer:
                     nav_out, self.phase, self.terminal_reason, self.visited_zones, None
                 )
             if rest_ticks >= 10:
+                if self.phase == "realign" and self._pending_standoff is not None:
+                    self.phase = "approach"
+                    self._settling_intermediate = False
+                    self._leg_start_ms = int(now_ms)
+                    self.nav = self._make_nav(self._pending_standoff, initial_scan=False)
+                    masked = NavTickOutput(
+                        ZERO, ZERO, 0.0, True, "visible", False, False, "ok", None, False
+                    )
+                    ag = (self._pending_standoff.x, self._pending_standoff.y, self._pending_standoff.yaw)
+                    return ExploreTickOutput(masked, self.phase, self.terminal_reason, self.visited_zones, ag)
                 self.visited_zones += 1
                 self.visited_goals.append((self.map.map_pose.x, self.map.map_pose.y))
                 if not self._start_next_leg(initial_scan=True, now_ms=now_ms):
@@ -612,7 +705,7 @@ class SearchExplorer:
                         if c is None:
                             return False
                         ny_g, nx_g = self.map.grid.shape
-                        sub = self.map.grid[max(0, c[1]-6):min(ny_g, c[1]+7), max(0, c[0]-6):min(nx_g, c[0]+7)]
+                        sub = self.map.grid[max(0, c[1]-7):min(ny_g, c[1]+8), max(0, c[0]-7):min(nx_g, c[0]+8)]
                         if (sub == OCCUPIED).any():
                             return False
                     return True
