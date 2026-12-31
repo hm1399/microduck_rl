@@ -10,8 +10,8 @@ Implements strict Stage 3 invariants (docs/brain_tests.md X4/T3 memory counterex
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import math
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -48,6 +48,7 @@ class TrackState:
     distinct_sightings: int = 1
     status: str = "visible"  # visible, search_hint, absent, ambiguous
     speed_history: list[float] = field(default_factory=list)
+    locations: list[tuple[int, float, float]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -114,25 +115,25 @@ class TargetTracker:
             tr.map_xy = new_transform.apply_point(*tr.odom_xy)
             # Stationary transform shift must never fabricate object velocity.
             tr.velocity_xy = (0.0, 0.0)
-        return dict(
-            transform_version=new_transform.version,
-            delta_travel_m=0.0,
-            fabricated_speed=0.0,
-            found_triggered=False,
-        )
+            tr.locations.clear()
+        return {
+            "transform_version": new_transform.version,
+            "delta_travel_m": 0.0,
+            "fabricated_speed": 0.0,
+            "found_triggered": False,
+        }
 
-    def _matches_spec(self, det: Detection) -> bool:
+    def matches(self, det: Detection) -> bool:
         if det.category != self.target_category or det.color != self.target_color:
             return False
-        if self.target_signature is not None and det.signature != self.target_signature:
-            return False
-        return True
+        return self.target_signature is None or det.signature == self.target_signature
 
     def _project_detection(self, det: Detection, robot_map: Pose2D) -> tuple[float, float] | None:
-        if det.position_map_xy is not None:
-            return det.position_map_xy
-        if not det.range_valid or det.range_m is None or not math.isfinite(det.range_m):
+        if (not det.range_valid or det.range_m is None or not math.isfinite(det.range_m)
+                or det.range_m <= 0.0):
             return None
+        if det.position_map_xy is not None:
+            return det.position_map_xy if all(map(math.isfinite, det.position_map_xy)) else None
         ang = robot_map.yaw + det.bearing_rad
         horiz = det.range_m * math.cos(det.elevation_rad)
         return robot_map.x + horiz * math.cos(ang), robot_map.y + horiz * math.sin(ang)
@@ -182,6 +183,8 @@ class TargetTracker:
         clear_sightline: bool = False,
     ) -> TrackerUpdate:
         """Process one camera+ToF observation frame with strict freshness & identity checks."""
+        if type(now_ms) is not int or now_ms < 0:
+            raise ValueError("Invalid monotonic clock")
         # Stale / duplicate / invalid frame rejection (T4).
         if (
             not valid_frame
@@ -201,7 +204,8 @@ class TargetTracker:
         self.last_captured_ms = captured_ms
         self.seen_frames.add(frame_number)
 
-        matching = [d for d in detections if self._matches_spec(d)]
+        matching = [d for d in detections if self.matches(d)
+                    and math.isfinite(d.bearing_rad) and math.isfinite(d.elevation_rad)]
 
         # Detect crossing / mutual occlusion between two visually indistinguishable targets (T3).
         if len(matching) >= 2:
@@ -219,7 +223,7 @@ class TargetTracker:
                                 if (p_i and p_j)
                                 else 9.9
                             )
-                            if ang_sep <= math.radians(10.0) or dist_ij <= 0.25:
+                            if ang_sep <= math.radians(12.0) or dist_ij <= 0.25:
                                 self.indistinguishable_overlap_seen = True
 
         if not matching:
@@ -234,9 +238,7 @@ class TargetTracker:
 
         # If two indistinguishable targets previously overlapped/occluded and now only 1 remains
         # (or 2 are still ambiguous without a distinguishing signature), refuse to guess (T3)!
-        if self.indistinguishable_overlap_seen and (
-            len(matching) == 1 or len({d.signature for d in matching}) == 1
-        ):
+        if self.indistinguishable_overlap_seen or self.rebind_requested:
             self.ambiguous = True
             self.rebind_requested = True
             if self.bound_track_id is not None and self.bound_track_id in self.tracks:
@@ -272,9 +274,12 @@ class TargetTracker:
                 if dist < best_d:
                     best_d = dist
                     chosen = d
-            if best_d > self.max_assoc_dist_m and len(matching) == 1 and not self.indistinguishable_overlap_seen:
-                # Single target moved slightly faster than gate; keep tracking cleanly.
-                chosen = matching[0]
+            if math.isfinite(best_d) and best_d > self.max_assoc_dist_m:
+                # A distant lookalike cannot inherit a previously bound identity.
+                self.ambiguous = self.rebind_requested = True
+                self.last_good_bearing = self.last_good_elevation = None
+                bound.status = "ambiguous"
+                return self._handle_missing(now_ms, "ambiguous_identity", frame_number, captured_ms)
         else:
             # First lock: if multiple indistinguishable candidates exist with no prior binding,
             # require disambiguation if target_signature is specified vs not.
@@ -293,10 +298,19 @@ class TargetTracker:
             podom = self.transform.inverse().apply_point(*pmap)
             if self.bound_track_id is not None and self.bound_track_id in self.tracks:
                 tr = self.tracks[self.bound_track_id]
-                dt = (captured_ms - tr.last_seen_ms) * 0.001
-                if dt > 1e-4:
-                    raw_vx = (pmap[0] - tr.map_xy[0]) / dt
-                    raw_vy = (pmap[1] - tr.map_xy[1]) / dt
+                # Estimate velocity from a short history of actual range
+                # measurements. Differencing adjacent noisy rays exaggerates speed.
+                if captured_ms - tr.last_seen_ms >= self.frame_age_limit_ms:
+                    tr.locations.clear()
+                    tr.velocity_xy = (0., 0.)
+                tr.locations = [pt for pt in tr.locations if captured_ms - pt[0] <= 500]
+                tr.locations.append((captured_ms, *pmap))
+                # An isolated range or a 65 ms baseline is not a velocity.
+                if len(tr.locations) >= 3 and captured_ms - tr.locations[0][0] >= 200:
+                    ts, xs, ys = np.asarray(tr.locations).T
+                    rel = (ts - ts.mean()) * .001
+                    raw_vx = float(rel @ xs / (rel @ rel))
+                    raw_vy = float(rel @ ys / (rel @ rel))
                     vx = self.vel_alpha * raw_vx + (1.0 - self.vel_alpha) * tr.velocity_xy[0]
                     vy = self.vel_alpha * raw_vy + (1.0 - self.vel_alpha) * tr.velocity_xy[1]
                     tr.velocity_xy = (vx, vy)
@@ -323,16 +337,18 @@ class TargetTracker:
                     confidence=0.85,
                     last_seen_ms=captured_ms,
                     last_frame_number=frame_number,
+                    locations=[(captured_ms, *pmap)],
                     distinct_sightings=1,
                     status="visible",
                 )
                 self.tracks[tid] = tr
                 self.bound_track_id = tid
-                est_speed = 0.0
             matched = tr
         else:
             # Valid sight without certified range: look-only (never invent map position).
-            matched = self.tracks.get(self.bound_track_id) if self.bound_track_id else None
+            matched = None
+            if self.bound_track_id is not None:
+                self.tracks[self.bound_track_id].status = "search_hint"
 
         return TrackerUpdate(
             accepted=True,

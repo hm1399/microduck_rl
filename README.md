@@ -324,7 +324,24 @@ control tick. Feed measured support and body motion into its `SkillGate`.
 The simulator owns the session, clock, region, calibrated speed limits and
 clearance decision. A new connection needs a new session identifier.
 This module has no hardware connection and does not replace the body policy.
-Run `python -m pytest -q tests/test_brain_gate.py` in the pinned Colab CPU environment.
+The [search controller](src/mjlab_microduck/perception/explorer.py) accepts only
+`find` (with an observation route) or `explore`. Send the paired frame's original
+`captured_ms` and `capture_pose` to `step` after updating the map from that frame.
+The target tracker requires a real associated distance before storing a position.
+A repeated frame cannot count toward the three observations needed to approach.
+Missing range or an ambiguous identity must withhold movement. Three stops
+caused by lost range in a three-second window close the request as incomplete.
+Observation stops reserve the initial heading uncertainty and require three
+fresh views while stationary inside the designated zone. Apply `NearField`
+and the full-body region check to the final command, including launch pulses.
+The separate simulator benchmarks use a body-frame velocity sensor for odometry.
+They do not establish hardware performance or authorize automatic following.
+
+Run the corresponding checks in the pinned Colab CPU environment.
+
+```bash
+python -m pytest -q tests/test_brain_gate.py tests/test_navigation_map.py tests/test_stage3_perception.py
+```
 
 ### Backlash variants
 

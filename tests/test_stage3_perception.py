@@ -1,14 +1,23 @@
 """Stage 3 X4 & T3 memory counterexamples, T4 stale-frame guard, and frozen Stage 2 N contract."""
 from __future__ import annotations
 
-import math
-
+import numpy as np
 import pytest
 
 from mjlab_microduck.navigation import BODIES, FROZEN_A1
-from mjlab_microduck.navigation.local_map import OCCUPIED, LocalOccupancyMap, Pose2D, Transform2D
+from mjlab_microduck.navigation.local_map import (
+    OCCUPIED,
+    LocalOccupancyMap,
+    Pose2D,
+    Transform2D,
+)
+from mjlab_microduck.navigation.rule_navigator import NavTickOutput
 from mjlab_microduck.perception import FROZEN_N
-from mjlab_microduck.perception.explorer import compute_standoff_goal
+from mjlab_microduck.perception.explorer import (
+    NearField,
+    SearchExplorer,
+    compute_standoff_goal,
+)
 from mjlab_microduck.perception.tracker import Detection, TargetTracker
 
 
@@ -169,3 +178,156 @@ def test_standoff_ignores_target_own_surface_but_blocks_intervening_wall():
         (2.15, 0.0), Pose2D(0.0, 0.0, 0.0), lmap, room_bounds=(-1.6, 3.2, -0.75, 0.75)
     )
     assert goal2 is None and reason2 == "behind_wall"
+
+
+def _observe(tracker, seq, t, xy=(1.2, .1), valid=True):
+    obj = Detection("sphere", "red", "plain", .1, -.1, 1.2 if valid else None, valid, xy)
+    return tracker.update(frame_number=seq, captured_ms=t, now_ms=t+5,
+                          robot_map=Pose2D(0., 0., 0.), head_yaw_rad=0., detections=[obj])
+
+
+def test_range_required_for_projection_and_reset_velocity_on_gap():
+    t = TargetTracker()
+    visual = _observe(t, 1, 70, valid=False)
+    assert visual.accepted and visual.matched_track is None and t.bound_track_id is None
+    for i in range(2, 5):
+        assert _observe(t, i, i*65).estimated_speed_m_s is None
+    assert _observe(t, 5, 335).estimated_speed_m_s == pytest.approx(0.)
+    assert _observe(t, 6, 650, (1.21, .1)).estimated_speed_m_s is None
+    assert _observe(t, 7, 715).estimated_speed_m_s is None
+
+
+def test_far_lookalike_cannot_take_over_or_restore_an_ambiguous_track():
+    t = TargetTracker()
+    _observe(t, 1, 70)
+    update = _observe(t, 2, 135, (2.1, .1))
+    assert update.ambiguous and update.rebind_requested and update.bearing_rad is None
+    assert _observe(t, 3, 200).matched_track is None
+    assert t.tracks[t.bound_track_id].distinct_sightings == 1
+
+
+def _explorer(mode="find"):
+    mp = LocalOccupancyMap(resolution=.05, bounds=(-2., 4., -2.5, 2.5), frame_age_limit_ms=100)
+    mp.update_odometry(Pose2D(0., 0., 0.), now_ms=0)
+    return SearchExplorer(mp, TargetTracker(), task_mode=mode, room_bounds=(-1., 3., -2., 2.),
+                          observation_zones=[Pose2D(.8, 0., 0.)])
+
+
+def _step(x, seq, t, now, *, target=False, occluded=False, rest=10, previous=(0., 0., 0.)):
+    mm = np.zeros(64, dtype=int)
+    st = np.full(64, 255, dtype=int)
+    axes = np.zeros(64)
+    x.map.last_frame_number = seq
+    x.map.last_captured_ms = t
+    return x.step(now//20, now, latest_frame=(seq, mm, st, axes, axes),
+                  captured_ms=t, capture_pose=x.map.map_pose, gate_state="ready", rest_ticks=rest,
+                  head_yaw_rad=0., prev_final=previous, target_occluded=occluded,
+                  detections=[Detection("sphere", "red", "plain", .1, -.1, 1.2, True, (1.2, .1))]
+                  if target else [])
+
+
+def test_no_task_answer_and_no_false_report_when_route_is_blocked():
+    for key in ("absent", "restricted"):
+        with pytest.raises(ValueError):
+            _explorer(key)
+    x = _explorer()
+    zero = (0., 0., 0.)
+    x.nav.step = lambda *a, **kw: NavTickOutput(zero, zero, 0., False, "panel", False, True,
+                                                "blocked", None, False)
+    out = _step(x, 1, 70, 80)
+    assert out.status == "incomplete" and out.visited_zones == 0
+
+
+@pytest.mark.parametrize("now", [60, 180])
+def test_future_or_expired_input_cannot_start_search(now):
+    x = _explorer()
+    out = _step(x, 1, 70, now, target=True)
+    assert out.status == "incomplete" and out.reason == "invalid_capture"
+    assert not any(out.nav_out.a1_corrected)
+
+
+def test_three_sightings_require_distinct_frames_and_unchanged_capture_time():
+    x = _explorer()
+    for now in (80, 100, 120):
+        out = _step(x, 1, 70, now, target=True)
+        assert out.status == "search" and not any(out.nav_out.a1_corrected)
+        assert x.confirmed == 1 and x.confirmed_at == 70
+    _step(x, 2, 135, 140, target=True)
+    assert _step(x, 3, 200, 200, target=True).status == "approach"
+    lost = _step(x, 4, 270, 280)
+    assert not lost.nav_out.clear and not any(lost.nav_out.a1_corrected)
+    assert x.confirmed == 0
+
+
+def test_zone_visit_waits_for_rest_and_three_unique_frames():
+    x = _explorer()
+    x.map.update_odometry(Pose2D(.79, 0., 0.), now_ms=60)
+    x.nav.mode = "navigate"
+    for now in (80, 100, 120):
+        assert _step(x, 1, 70, now).visited_zones == 0
+    assert _step(x, 2, 135, 140, rest=9).visited_zones == 0
+    assert _step(x, 3, 200, 200).visited_zones == 0
+    assert _step(x, 4, 270, 280).visited_zones == 0
+    out = _step(x, 5, 335, 340)
+    assert out.status == "not_found" and out.visited_zones == 1
+
+
+def test_low_obstacle_guard_accounts_for_closing_motion_and_expires_points():
+    guard = NearField()
+    p = Pose2D(0., 0., 0.)
+    points = np.zeros((64, 3))
+    good = np.ones(64, dtype=bool)
+    points[2] = (.28, 0., .02)  # near floor
+    guard.update(70, points, good)
+    assert not guard.blocked(p, (.2, 0., .3))
+    points[2, 2] = .10
+    guard.update(135, points, good)
+    assert guard.blocked(p, (.2, 0., .3))
+    assert not guard.blocked(p, (-.2, 0., 0.))
+    assert guard.blocked(Pose2D(.12, 0., 0.), (.2, -.12, 0.))
+    assert not guard.blocked(p, (0., 0., 0.))
+    with pytest.raises(ValueError):
+        guard.update(135, points, good)
+    points[2, 2] = np.nan
+    with pytest.raises(ValueError, match="Nonfinite depth projection"):
+        guard.update(290, points, good)
+    assert guard.blocked(p, (.2, 0., .3))
+    guard.update(3150, points, ~good)
+    assert not guard.blocked(p, (.2, 0., .3))
+
+
+def test_third_range_interruption_closes_request_and_held_frames_do_not_count():
+    x = _explorer()
+    x.saw_target = True
+    move = (.16, 0., 0.)
+    for i, now in enumerate((80, 1080, 2080), 1):
+        out = _step(x, i, now-10, now, previous=move, rest=0)
+        assert not any(out.nav_out.a1_corrected) and len(x.range_stops) == i
+        if i < 3:
+            assert out.reason == "range_unconfirmed"
+            _step(x, i, now-10, now+20)
+            assert len(x.range_stops) == i
+    assert out.status == "incomplete" and out.reason == "repeated_range_loss"
+    for k in range(4, 9):
+        out = _step(x, k, 2200+k*65, 2210+k*65, target=True)
+        assert out.status == "incomplete" and not any(out.nav_out.a1_corrected)
+
+
+def test_well_separated_interruptions_do_not_accumulate_forever():
+    x = _explorer()
+    x.saw_target = True
+    for i, now in enumerate((80, 1880, 3680), 1):
+        x.wait_since = None  # restored between independent failures
+        out = _step(x, i, now-10, now, previous=(.16, 0., 0.), rest=0)
+        assert out.reason == "range_unconfirmed" and not any(out.nav_out.a1_corrected)
+
+
+def test_observation_stop_must_still_be_inside_zone_at_capture():
+    x = _explorer()
+    x.map.update_odometry(Pose2D(.79, 0., 0.), now_ms=60)
+    x.nav.mode = "navigate"
+    assert _step(x, 1, 70, 80).reason == "observing"
+    x.map.update_odometry(Pose2D(1., 0., 0.), now_ms=130)
+    out = _step(x, 2, 135, 140)
+    assert out.status == "incomplete" and out.visited_zones == 0
+    assert out.reason == "zone_uncertain"
