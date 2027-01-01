@@ -832,3 +832,48 @@ def make_microduck_terrain_v24_env_cfg(play: bool = False):
 
 MicroduckTerrainV24RlCfg = deepcopy(MicroduckTerrainV23RlCfg)
 MicroduckTerrainV24RlCfg.experiment_name = MicroduckTerrainV24RlCfg.run_name = "microduck_terrain_walk_v24"
+
+
+class TerrainUnassistedHeadingCommand(TerrainHeadingCommand):
+    """Keep v24 IMU observability and step-reward proofs, but inject ZERO yaw-rate feedback."""
+
+    def _update_command(self):
+        pending = self._pending_heading.clone()
+        TerrainRecentLateralCommand._update_command(self)
+        x, y, z = self.requested_twist.unbind(-1)
+        eligible = (self.is_forward_env & ~self.is_world_env & ~self.is_heading_env
+                    & ~self.is_standing_env & (x >= hold.MIN_SPEED) & (y == 0.) & (z == 0.))
+        restart = pending | ~eligible | ~self.active | (x != self._applied[:, 0])
+        self.active.copy_(eligible)
+        self.angle.masked_fill_(restart, 0.)
+        self.delayed.masked_fill_(restart, 0.)
+        self.bad_imu.masked_fill_(pending, False)
+        self.correction.zero_()
+        if self._samples:
+            if self._samples != hold.DECIMATION:
+                raise RuntimeError("Incomplete heading feedback tick")
+            self.delayed.copy_(self.angle)
+            self._samples = 0
+            self._ticks += 1
+        self._applied.copy_(self.requested_twist)
+        if self._ticks == 100 and self._samples == 0 and not getattr(self, "_printed_v25", False):
+            self._printed_v25 = True
+            diff = float((self._applied - self.requested_twist).abs().max().item()) + float(self.correction.abs().max().item())
+            print(f"[terrain-v25] imu_feedback=0 applied_diff={diff:.1f}", flush=True)
+
+
+@dataclass(kw_only=True)
+class TerrainUnassistedHeadingCommandCfg(TerrainHeadingCommandCfg):
+    command_class = TerrainUnassistedHeadingCommand
+
+
+def make_microduck_terrain_v25_env_cfg(play: bool = False):
+    """Keep v24 verbatim (v5-1500 warm start, lhw=4, mirror=4, lat_progress=3, stride=16); disable training-time IMU heading crutch."""
+    cfg = make_microduck_terrain_v24_env_cfg(play=play)
+    if not play:
+        cfg.commands["twist"] = TerrainUnassistedHeadingCommandCfg(**vars(cfg.commands["twist"]))
+    return cfg
+
+
+MicroduckTerrainV25RlCfg = deepcopy(MicroduckTerrainV24RlCfg)
+MicroduckTerrainV25RlCfg.experiment_name = MicroduckTerrainV25RlCfg.run_name = "microduck_terrain_walk_v25"

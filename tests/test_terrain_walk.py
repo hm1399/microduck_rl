@@ -12,7 +12,7 @@ from mjlab_microduck.tasks import MicroduckOnPolicyRunner
 from mjlab_microduck.robot.microduck_constants import get_backlash_spec, get_standup_spec, get_walk_spec
 from mjlab_microduck.tasks import mdp as terrain_mdp
 from mjlab_microduck.tasks.microduck_terrain_env_cfg import (
-    TerrainCrossTrackCommand, TerrainHeadingCommand, TerrainLateralCommand, TerrainLateralCommandCfg,
+    TerrainCrossTrackCommand, TerrainHeadingCommand, TerrainUnassistedHeadingCommand, TerrainLateralCommand, TerrainLateralCommandCfg,
     TerrainRecentLateralCommand, TerrainSyncedLateralCommand,
     TerrainReverseCommand, TerrainReverseCommandCfg, TerrainStraightForwardCommandCfg,
     WalkStripCfg, make_microduck_terrain_env_cfg, set_terrain_v12_target_period,
@@ -43,9 +43,10 @@ V21 = "Mjlab-Velocity-Sym-Rough-V21-MicroDuck"
 V22 = "Mjlab-Velocity-Sym-Rough-V22-MicroDuck"
 V23 = "Mjlab-Velocity-Sym-Rough-V23-MicroDuck"
 V24 = "Mjlab-Velocity-Sym-Rough-V24-MicroDuck"
+V25 = "Mjlab-Velocity-Sym-Rough-V25-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21, V22, V23, V24])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21, V22, V23, V24, V25])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -65,20 +66,23 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     assert record["task_id"] == task
     assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
     assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (
-        task in (V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21, V22, V23, V24))
-    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task in (V14, V15, V16, V17, V18, V19, V20, V21, V22, V23, V24))
+        task in (V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21, V22, V23, V24, V25))
+    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task in (V14, V15, V16, V17, V18, V19, V20, V21, V22, V23, V24, V25))
     assert ("forward_yaw_drift" in cfg.env.rewards) == (task == V16)
-    assert ("forward_heading_error" in cfg.env.rewards) == (task in (V17, V18, V19, V20, V21, V22, V23, V24))
+    assert ("forward_heading_error" in cfg.env.rewards) == (task in (V17, V18, V19, V20, V21, V22, V23, V24, V25))
     assert ("forward_cross_track" in cfg.env.rewards) == (task in (V20, V21))
-    if task in (V15, V16, V17, V18, V19, V20, V21, V22, V23, V24):
+    if task in (V15, V16, V17, V18, V19, V20, V21, V22, V23, V24, V25):
         assert cfg.agent.algorithm.symmetry_cfg["mirror_loss_coeff"] == 4.0
-    if task in (V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21, V22, V23, V24):
-        expected = TerrainHeadingCommand if task in (V18, V19, V22, V23, V24) else TerrainRecentLateralCommand
+    if task in (V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21, V22, V23, V24, V25):
+        expected = (
+            TerrainUnassistedHeadingCommand if task == V25
+            else (TerrainHeadingCommand if task in (V18, V19, V22, V23, V24) else TerrainRecentLateralCommand)
+        )
         assert cfg.env.commands["twist"].command_class is (TerrainCrossTrackCommand if task in (V20, V21) else expected)
         assert cfg.env.rewards["lateral_walk_progress"].params["recent_weight"] == .5
         act, = cfg.env.scene.entities["robot"].articulation.actuators
         assert act.delay_update_period == (1000 if task == V12 else 200)
-        assert act.immediate_target_stride == (16 if task == V24 else (8 if task in (V13, V23) else 0))
+        assert act.immediate_target_stride == (16 if task in (V24, V25) else (8 if task in (V13, V23) else 0))
     if task == V10:
         assert cfg.env.commands["twist"].command_class is TerrainSyncedLateralCommand
         assert cfg.env.commands["twist"].fraction_per_side == .08
@@ -1427,3 +1431,29 @@ def test_v22_only_scales_v19_lateral_progress(backlash):
             assert b.metrics["heading_correction_abs"].func is _lateral_progress_audit
             b.metrics["heading_correction_abs"].func = a.metrics["heading_correction_abs"].func
         assert a.rewards == b.rewards and a.metrics == b.metrics
+
+
+@pytest.mark.parametrize("backlash", [False, True])
+def test_v25_only_disables_imu_heading_feedback_in_training(backlash):
+    def task(name):
+        return name.replace("-MicroDuck", "-Backlash-MicroDuck") if backlash else name
+
+    old, new = (load_rl_cfg(task(v)) for v in (V24, V25))
+    assert load_runner_cls(task(V25)) is MicroduckOnPolicyRunner
+    assert new.run_name == new.experiment_name == "microduck_terrain_walk_v25"
+    old.run_name = old.experiment_name = new.run_name
+    assert old == new
+    for play in (False, True):
+        a, b = (load_env_cfg(task(v), play=play) for v in (V24, V25))
+        assert a.observations == b.observations and a.terminations == b.terminations
+        assert a.scene.terrain.terrain_generator == b.scene.terrain.terrain_generator
+        assert a.rewards == b.rewards and a.metrics == b.metrics and a.actions == b.actions
+        robot = b.scene.entities["robot"]
+        assert robot.spec_fn is (get_backlash_spec if backlash else get_standup_spec)
+        assert robot.articulation.actuators == a.scene.entities["robot"].articulation.actuators
+        if not play:
+            assert a.commands["twist"].command_class is TerrainHeadingCommand
+            assert b.commands["twist"].command_class is TerrainUnassistedHeadingCommand
+            assert vars(a.commands["twist"]) == vars(b.commands["twist"])
+        else:
+            assert a.commands == b.commands
