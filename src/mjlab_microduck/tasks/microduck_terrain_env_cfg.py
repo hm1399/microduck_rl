@@ -766,3 +766,36 @@ def make_microduck_terrain_v21_env_cfg(play: bool = False):
 
 MicroduckTerrainV21RlCfg = deepcopy(MicroduckTerrainV20RlCfg)
 MicroduckTerrainV21RlCfg.experiment_name = MicroduckTerrainV21RlCfg.run_name = "microduck_terrain_walk_v21"
+
+
+def _lateral_progress_audit(env):
+    """Compare delivered progress with the unweighted v19 term before reset."""
+    correction = _heading_audit(env)
+    term = env.command_manager.get_term("twist")
+    tick = term._ticks + 1
+    if tick <= 120:
+        manager = env.reward_manager
+        if tick == 1:
+            cfg = manager.get_term_cfg("lateral_walk_progress")
+            if cfg.weight != 3. or cfg.params != {"width_deg": 12., "recent_weight": .5}:
+                raise ValueError("Unexpected v22 lateral progress configuration")
+            term._progress_errors = torch.zeros((), dtype=torch.long, device=env.device)
+        actual = manager._step_reward[:, term._proof_idx[2]]
+        reference = mdp.lateral_walk_progress(env, width_deg=12., recent_weight=.5)
+        term._progress_errors.add_((~torch.isclose(actual, 3. * reference, atol=1.e-7)).sum())
+        if tick == 120:
+            print(f"[terrain-v22] lateral_progress weight=3.0 invalid={int(term._progress_errors)}", flush=True)
+    return correction
+
+
+def make_microduck_terrain_v22_env_cfg(play: bool = False):
+    """Change only the supported lateral progress weight relative to v19."""
+    cfg = make_microduck_terrain_v19_env_cfg(play=play)
+    if not play:
+        cfg.rewards["lateral_walk_progress"].weight = 3.
+        cfg.metrics["heading_correction_abs"].func = _lateral_progress_audit
+    return cfg
+
+
+MicroduckTerrainV22RlCfg = deepcopy(MicroduckTerrainV19RlCfg)
+MicroduckTerrainV22RlCfg.experiment_name = MicroduckTerrainV22RlCfg.run_name = "microduck_terrain_walk_v22"
