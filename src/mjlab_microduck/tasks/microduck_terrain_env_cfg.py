@@ -799,3 +799,15 @@ def make_microduck_terrain_v22_env_cfg(play: bool = False):
 
 MicroduckTerrainV22RlCfg = deepcopy(MicroduckTerrainV19RlCfg)
 MicroduckTerrainV22RlCfg.experiment_name = MicroduckTerrainV22RlCfg.run_name = "microduck_terrain_walk_v22"
+
+
+def make_microduck_terrain_v23_env_cfg(play: bool = False):
+    """Keep v22 and deliver immediate actuator targets to one in eight training rows."""
+    cfg = make_microduck_terrain_v22_env_cfg(play=play)
+    if not play:
+        set_terrain_v13_target_mix(cfg)
+    return cfg
+
+
+MicroduckTerrainV23RlCfg = deepcopy(MicroduckTerrainV22RlCfg)
+MicroduckTerrainV23RlCfg.experiment_name = MicroduckTerrainV23RlCfg.run_name = "microduck_terrain_walk_v23"

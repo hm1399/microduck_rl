@@ -41,9 +41,10 @@ V19 = "Mjlab-Velocity-Sym-Rough-V19-MicroDuck"
 V20 = "Mjlab-Velocity-Sym-Rough-V20-MicroDuck"
 V21 = "Mjlab-Velocity-Sym-Rough-V21-MicroDuck"
 V22 = "Mjlab-Velocity-Sym-Rough-V22-MicroDuck"
+V23 = "Mjlab-Velocity-Sym-Rough-V23-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21, V22])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21, V22, V23])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -63,20 +64,20 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     assert record["task_id"] == task
     assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
     assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (
-        task in (V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21, V22))
-    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task in (V14, V15, V16, V17, V18, V19, V20, V21, V22))
+        task in (V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21, V22, V23))
+    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task in (V14, V15, V16, V17, V18, V19, V20, V21, V22, V23))
     assert ("forward_yaw_drift" in cfg.env.rewards) == (task == V16)
-    assert ("forward_heading_error" in cfg.env.rewards) == (task in (V17, V18, V19, V20, V21, V22))
+    assert ("forward_heading_error" in cfg.env.rewards) == (task in (V17, V18, V19, V20, V21, V22, V23))
     assert ("forward_cross_track" in cfg.env.rewards) == (task in (V20, V21))
-    if task in (V15, V16, V17, V18, V19, V20, V21, V22):
+    if task in (V15, V16, V17, V18, V19, V20, V21, V22, V23):
         assert cfg.agent.algorithm.symmetry_cfg["mirror_loss_coeff"] == 4.0
-    if task in (V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21, V22):
-        expected = TerrainHeadingCommand if task in (V18, V19, V22) else TerrainRecentLateralCommand
+    if task in (V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21, V22, V23):
+        expected = TerrainHeadingCommand if task in (V18, V19, V22, V23) else TerrainRecentLateralCommand
         assert cfg.env.commands["twist"].command_class is (TerrainCrossTrackCommand if task in (V20, V21) else expected)
         assert cfg.env.rewards["lateral_walk_progress"].params["recent_weight"] == .5
         act, = cfg.env.scene.entities["robot"].articulation.actuators
         assert act.delay_update_period == (1000 if task == V12 else 200)
-        assert act.immediate_target_stride == (8 if task == V13 else 0)
+        assert act.immediate_target_stride == (8 if task in (V13, V23) else 0)
     if task == V10:
         assert cfg.env.commands["twist"].command_class is TerrainSyncedLateralCommand
         assert cfg.env.commands["twist"].fraction_per_side == .08
@@ -1019,21 +1020,24 @@ def test_v14_turn_cost_is_symmetric_periodic_and_only_for_side_rehearsal():
 
 
 @pytest.mark.parametrize("backlash", [False, True])
-def test_v13_target_mix_is_training_only(backlash):
+@pytest.mark.parametrize("baseline,variant", [(V11, V13), (V22, V23)])
+def test_target_mix_is_training_only(backlash, baseline, variant):
     def task(name):
         return name.replace("-MicroDuck", "-Backlash-MicroDuck") if backlash else name
 
-    before, after = (load_env_cfg(task(k)) for k in (V11, V13))
+    before, after = (load_env_cfg(task(k)) for k in (baseline, variant))
     old, new = (cfg.scene.entities["robot"].articulation.actuators[0] for cfg in (before, after))
     assert old.immediate_target_stride == 0
     assert type(new) is type(old) and vars(new) == dict(vars(old), immediate_target_stride=8)
     assert after.commands == before.commands and after.rewards == before.rewards
     assert after.observations == before.observations
+    assert after.metrics == before.metrics and after.terminations == before.terminations
+    assert after.actions == before.actions and load_runner_cls(task(variant)) is MicroduckOnPolicyRunner
     assert after.scene.terrain.terrain_generator == before.scene.terrain.terrain_generator
-    rl = load_rl_cfg(task(V13))
-    assert rl.run_name == rl.experiment_name == "microduck_terrain_walk_v13"
-    assert rl.max_iterations == 2000 and rl.algorithm.symmetry_cfg == load_rl_cfg(task(V11)).algorithm.symmetry_cfg
-    previous, play = (load_env_cfg(task(k), play=True) for k in (V11, V13))
+    rl = load_rl_cfg(task(variant))
+    assert rl.run_name == rl.experiment_name == "microduck_terrain_walk_" + variant.split("-")[-2].lower()
+    assert rl.max_iterations == 2000 and rl.algorithm.symmetry_cfg == load_rl_cfg(task(baseline)).algorithm.symmetry_cfg
+    previous, play = (load_env_cfg(task(k), play=True) for k in (baseline, variant))
     assert play.scene.entities["robot"].articulation.actuators == previous.scene.entities["robot"].articulation.actuators
     assert play.scene.entities["robot"].articulation.actuators[0].immediate_target_stride == 0
     assert play.commands == previous.commands and play.rewards == previous.rewards
