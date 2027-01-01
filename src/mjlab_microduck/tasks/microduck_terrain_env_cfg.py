@@ -728,3 +728,41 @@ def make_microduck_terrain_v20_env_cfg(play: bool = False):
 
 MicroduckTerrainV20RlCfg = deepcopy(MicroduckTerrainV19RlCfg)
 MicroduckTerrainV20RlCfg.experiment_name = MicroduckTerrainV20RlCfg.run_name = "microduck_terrain_walk_v20"
+
+
+def _side_reference_audit(env):
+    """Check the actual weighted turn cost against both references before reset."""
+    correction = _cross_track_audit(env)
+    term = env.command_manager.get_term("twist")
+    tick = term._ticks + 1
+    if tick <= 120:
+        manager = env.reward_manager
+        if tick == 1:
+            cfg = manager.get_term_cfg("lateral_yaw_drift")
+            if cfg.weight != -.5 or cfg.params != {"width_deg": 24., "onset_weight": .5}:
+                raise ValueError("Unexpected v21 side yaw configuration")
+            term._side_counts = torch.zeros(2, dtype=torch.long, device=env.device)
+        side = mdp._pure_lateral_command(term)
+        recent = mdp._yaw_cost(env, term.recent_heading, 24., side)
+        initial = mdp._yaw_cost(env, term.start_heading, 24., side)
+        actual = manager._step_reward[:, term._proof_idx[0]]
+        invalid = ~torch.isclose(actual, -.25 * (recent + initial), atol=1.e-7)
+        changed = side & ((recent - initial).abs() > 1.e-5)
+        term._side_counts.add_(torch.stack((changed, invalid)).sum(1))
+        if tick == 120:
+            different, wrong = term._side_counts.tolist()
+            print(f"[terrain-v21] side_yaw onset=0.5 different={different} invalid={wrong}", flush=True)
+    return correction
+
+
+def make_microduck_terrain_v21_env_cfg(play: bool = False):
+    """Anchor half of the existing side-turn cost to the original command heading."""
+    cfg = make_microduck_terrain_v20_env_cfg(play=play)
+    if not play:
+        cfg.rewards["lateral_yaw_drift"].params["onset_weight"] = .5
+        cfg.metrics["heading_correction_abs"].func = _side_reference_audit
+    return cfg
+
+
+MicroduckTerrainV21RlCfg = deepcopy(MicroduckTerrainV20RlCfg)
+MicroduckTerrainV21RlCfg.experiment_name = MicroduckTerrainV21RlCfg.run_name = "microduck_terrain_walk_v21"

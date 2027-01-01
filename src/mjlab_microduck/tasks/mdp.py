@@ -6933,15 +6933,24 @@ def forward_cross_track(env: ManagerBasedRlEnv, width_m: float = .18) -> torch.T
     return torch.where(term.active, cost.nan_to_num(nan=1.), 0.)
 
 
-def lateral_yaw_drift(env: ManagerBasedRlEnv, width_deg: float = 24.) -> torch.Tensor:
-    """Bounded cost of net turning over the last second of a side command.
+def lateral_yaw_drift(
+    env: ManagerBasedRlEnv, width_deg: float = 24., *, onset_weight: float = 0.,
+) -> torch.Tensor:
+    """Bounded turn cost relative to the last second and optionally the initial heading.
 
     Apply a negative weight. The command's existing heading buffer is reset on
     resampling. Its clipped history covers only this command, even after falls.
     Keep charging during slow or unsupported steps so turning cannot switch it off.
     """
     term = env.command_manager.get_term("twist")
-    return _yaw_cost(env, term.recent_heading, width_deg, _pure_lateral_command(term))
+    if not 0. <= onset_weight <= 1.:
+        raise ValueError("Invalid side onset weight")
+    active = _pure_lateral_command(term)
+    recent = _yaw_cost(env, term.recent_heading, width_deg, active)
+    if not onset_weight:
+        return recent
+    initial = _yaw_cost(env, term.start_heading, width_deg, active)
+    return torch.lerp(recent, initial, onset_weight)
 
 
 def lateral_walk_progress(

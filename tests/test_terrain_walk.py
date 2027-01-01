@@ -39,9 +39,10 @@ V17 = "Mjlab-Velocity-Sym-Rough-V17-MicroDuck"
 V18 = "Mjlab-Velocity-Sym-Rough-V18-MicroDuck"
 V19 = "Mjlab-Velocity-Sym-Rough-V19-MicroDuck"
 V20 = "Mjlab-Velocity-Sym-Rough-V20-MicroDuck"
+V21 = "Mjlab-Velocity-Sym-Rough-V21-MicroDuck"
 
 
-@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20])
+@pytest.mark.parametrize("task", [TASK, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21])
 @pytest.mark.parametrize("envs,iterations", [(64, 5), (2048, 2000)])
 def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task):
     """Exercise both tyro passes. Instantiating a cfg alone skips type checks."""
@@ -61,16 +62,16 @@ def test_terrain_train_cli_parses_warm_start(monkeypatch, envs, iterations, task
     assert record["task_id"] == task
     assert isinstance(cfg.env.commands["twist"], TerrainReverseCommandCfg) == (task != TASK)
     assert isinstance(cfg.env.commands["twist"], TerrainLateralCommandCfg) == (
-        task in (V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20))
-    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task in (V14, V15, V16, V17, V18, V19, V20))
+        task in (V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21))
+    assert ("lateral_yaw_drift" in cfg.env.rewards) == (task in (V14, V15, V16, V17, V18, V19, V20, V21))
     assert ("forward_yaw_drift" in cfg.env.rewards) == (task == V16)
-    assert ("forward_heading_error" in cfg.env.rewards) == (task in (V17, V18, V19, V20))
-    assert ("forward_cross_track" in cfg.env.rewards) == (task == V20)
-    if task in (V15, V16, V17, V18, V19, V20):
+    assert ("forward_heading_error" in cfg.env.rewards) == (task in (V17, V18, V19, V20, V21))
+    assert ("forward_cross_track" in cfg.env.rewards) == (task in (V20, V21))
+    if task in (V15, V16, V17, V18, V19, V20, V21):
         assert cfg.agent.algorithm.symmetry_cfg["mirror_loss_coeff"] == 4.0
-    if task in (V11, V12, V13, V14, V15, V16, V17, V18, V19, V20):
+    if task in (V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21):
         expected = TerrainHeadingCommand if task in (V18, V19) else TerrainRecentLateralCommand
-        assert cfg.env.commands["twist"].command_class is (TerrainCrossTrackCommand if task == V20 else expected)
+        assert cfg.env.commands["twist"].command_class is (TerrainCrossTrackCommand if task in (V20, V21) else expected)
         assert cfg.env.rewards["lateral_walk_progress"].params["recent_weight"] == .5
         act, = cfg.env.scene.entities["robot"].articulation.actuators
         assert act.delay_update_period == (1000 if task == V12 else 200)
@@ -1001,8 +1002,16 @@ def test_v14_turn_cost_is_symmetric_periodic_and_only_for_side_rehearsal():
     assert cost[5] > .99 and cost[6] == 1 and (cost[7:] == 0).all()
     assert torch.equal(cost, terrain_mdp.lateral_yaw_drift(env))
     # An old heading changes the cost even with the same current orientation.
+    term.start_heading = recent.clone()
     recent[1] = yaw[1]
     assert terrain_mdp.lateral_yaw_drift(env)[1] == 0
+    mixed = terrain_mdp.lateral_yaw_drift(env, onset_weight=.5)
+    assert mixed[1] == .5 * cost[1] and torch.equal(mixed[2:], cost[2:])
+    term.start_heading[1] = yaw[1]
+    assert terrain_mdp.lateral_yaw_drift(env, onset_weight=.5)[1] == 0
+    for bad in (-.01, 1.01, float("nan")):
+        with pytest.raises(ValueError, match="onset weight"):
+            terrain_mdp.lateral_yaw_drift(env, onset_weight=bad)
     for width in (0., -1., 91., float("nan")):
         with pytest.raises(ValueError, match="yaw width"):
             terrain_mdp.lateral_yaw_drift(env, width_deg=width)
@@ -1356,3 +1365,30 @@ def test_v20_proof_observes_actual_weighted_values_once(cross_track_env, capsys)
     cfg.weight = .35
     with pytest.raises(ValueError, match="cross-track configuration"):
         _cross_track_audit(env)
+
+
+@pytest.mark.parametrize("backlash", [False, True])
+def test_v21_only_changes_side_reference_in_training(backlash):
+    from mjlab_microduck.tasks.microduck_terrain_env_cfg import _side_reference_audit
+
+    def task(name):
+        return name.replace("-MicroDuck", "-Backlash-MicroDuck") if backlash else name
+
+    old, new = (load_rl_cfg(task(v)) for v in (V20, V21))
+    assert load_runner_cls(task(V21)) is MicroduckOnPolicyRunner
+    assert new.run_name == new.experiment_name == "microduck_terrain_walk_v21"
+    old.run_name = old.experiment_name = new.run_name
+    assert old == new
+    for play in (False, True):
+        a, b = (load_env_cfg(task(v), play=play) for v in (V20, V21))
+        assert a.observations == b.observations and a.terminations == b.terminations
+        assert a.scene.terrain.terrain_generator == b.scene.terrain.terrain_generator
+        assert a.commands == b.commands and a.actions == b.actions
+        robot = b.scene.entities["robot"]
+        assert robot.spec_fn is (get_backlash_spec if backlash else get_standup_spec)
+        assert robot.articulation.actuators == a.scene.entities["robot"].articulation.actuators
+        if not play:
+            assert b.rewards["lateral_yaw_drift"].params.pop("onset_weight") == .5
+            assert b.metrics["heading_correction_abs"].func is _side_reference_audit
+            b.metrics["heading_correction_abs"].func = a.metrics["heading_correction_abs"].func
+        assert a.rewards == b.rewards and a.metrics == b.metrics
