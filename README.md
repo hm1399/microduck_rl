@@ -267,9 +267,18 @@ selects the walker immediately with brief pitch support. Manual head control
 and recovery take priority. The exported ONNX and hardware runtime do not
 include this compensation.
 
+### Terrain v28
+
+`Mjlab-Velocity-Sym-Rough-V28-MicroDuck` and its Backlash variant use v26
+heading feedback and lateral target gating. Only during training, the actor
+resamples its angular velocity lag (0 or 1 control step) every 8 control
+steps. Look for `[terrain-v28] actor_gyro lag=0-1 period=8` and the v27
+history marker. Play, deployment clocks and the 61-to-14 interface stay
+unchanged. Start from the v5 iteration 1500 checkpoint with a fresh optimizer.
+
 ### Terrain fault history
 
-V27 training (including Backlash) keeps a device-local ring of the latest 16
+Training runs for V27 and V28 (including Backlash) keep a device-local ring of the latest 16
 physics samples at 200 Hz. Play and older recipes retain their previous hooks.
 Look for `[terrain-history] armed` in the private training log. The first
 `[terrain-v18] nonfinite` line identifies the affected row and total count.

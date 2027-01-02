@@ -1028,3 +1028,34 @@ def make_microduck_terrain_v27_env_cfg(play: bool = False):
 
 MicroduckTerrainV27RlCfg = deepcopy(MicroduckTerrainV26RlCfg)
 MicroduckTerrainV27RlCfg.experiment_name = MicroduckTerrainV27RlCfg.run_name = "microduck_terrain_walk_v27"
+
+
+def _v28_timing_audit(env):
+    """Verify the training actor's gyro clock on the first real step."""
+    term = env.command_manager.get_term("twist")
+    if term._ticks == 0:
+        gyro = env.cfg.observations["actor"].terms["base_ang_vel"]
+        if (gyro.delay_min_lag, gyro.delay_max_lag, gyro.delay_update_period) != (0, 1, 8):
+            raise ValueError("Unexpected v28 gyro delay")
+        print("[terrain-v28] actor_gyro lag=0-1 period=8", flush=True)
+    return _lateral_immediate_audit(env)
+
+
+def make_microduck_terrain_v28_env_cfg(play: bool = False):
+    """Resample only the training actor gyro age more often than in v26."""
+    cfg = make_microduck_terrain_v26_env_cfg(play=play)
+    if not play:
+        from .terrain_fault import recorded_push, record_heading_sample
+
+        gyro = cfg.observations["actor"].terms["base_ang_vel"]
+        if (gyro.delay_min_lag, gyro.delay_max_lag, gyro.delay_update_period) != (0, 1, 64):
+            raise ValueError("Unexpected v26 gyro baseline")
+        gyro.delay_update_period = 8
+        cfg.metrics["heading_correction_abs"].func = _v28_timing_audit
+        cfg.metrics["heading_imu_abs_rad"].func = record_heading_sample
+        cfg.events["push_robot"].func = recorded_push
+    return cfg
+
+
+MicroduckTerrainV28RlCfg = deepcopy(MicroduckTerrainV26RlCfg)
+MicroduckTerrainV28RlCfg.experiment_name = MicroduckTerrainV28RlCfg.run_name = "microduck_terrain_walk_v28"

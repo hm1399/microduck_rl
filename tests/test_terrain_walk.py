@@ -1556,3 +1556,37 @@ def test_v27_mixed_imu_heading_and_v26_parity():
         act, = cfg.scene.entities["robot"].articulation.actuators
         assert act.immediate_target_stride == 0
         assert act.immediate_target_lateral_only is False
+
+
+@pytest.mark.parametrize("variant", ["", "-Backlash"])
+@pytest.mark.parametrize("play", [False, True])
+def test_v28_gyro_clock_and_v26_controls(variant, play):
+    from mjlab_microduck.tasks.terrain_fault import record_heading_sample, recorded_push
+
+    task = f"Mjlab-Velocity-Sym-Rough-V28{variant}-MicroDuck"
+    cfg = load_env_cfg(task, play=play)
+    ref = load_env_cfg(task.replace("V28", "V26"), play=play)
+    assert load_rl_cfg(task).experiment_name == "microduck_terrain_walk_v28"
+    assert load_rl_cfg(task).algorithm.symmetry_cfg["mirror_loss_coeff"] == 4.
+    assert type(cfg.commands["twist"]) is type(ref.commands["twist"])
+    assert {k: t.weight for k, t in cfg.rewards.items()} == {
+        k: t.weight for k, t in ref.rewards.items()
+    }
+    for group, obs in ref.observations.items():
+        for name, original in obs.terms.items():
+            term = cfg.observations[group].terms[name]
+            assert (term.delay_min_lag, term.delay_max_lag) == (
+                original.delay_min_lag, original.delay_max_lag
+            )
+            if (group, name) == ("actor", "base_ang_vel") and not play:
+                assert original.delay_update_period == 64
+                assert (term.delay_min_lag, term.delay_max_lag, term.delay_update_period) == (0, 1, 8)
+            else:
+                assert term.delay_update_period == original.delay_update_period
+    act, = cfg.scene.entities["robot"].articulation.actuators
+    assert act.immediate_target_stride == (0 if play else 2)
+    if not play:
+        assert act.immediate_target_lateral_only
+        assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
+        assert cfg.metrics["heading_imu_abs_rad"].func is record_heading_sample
+        assert cfg.events["push_robot"].func is recorded_push
