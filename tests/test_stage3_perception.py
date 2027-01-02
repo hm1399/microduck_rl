@@ -272,6 +272,28 @@ def test_zone_visit_waits_for_rest_and_three_unique_frames():
     assert out.status == "not_found" and out.visited_zones == 1
 
 
+def test_exploration_retains_hidden_divider_only_as_a_bounded_veto():
+    points = np.zeros((64, 3))
+    points[0] = (.85, .1, .12)
+    seen = np.arange(64) == 0
+    missing = np.zeros(64, dtype=bool)
+    pose = Pose2D(.59, .1, 0.)
+    turning = (.16, 0., -.30)
+    search = NearField()
+    explore = NearField(exploration=True)
+    for guard in (search, explore):
+        guard.update(70, points, seen)
+        guard.update(12_070, points, missing)
+    assert not search.blocked(pose, turning)
+    assert explore.blocked(pose, turning)
+    assert not explore.blocked(pose, (-.16, 0., 0.))
+    assert not explore.blocked(pose, (0., 0., 0.))
+    explore.update(15_070, points, missing)
+    assert explore.blocked(pose, turning)
+    explore.update(15_071, points, missing)
+    assert not explore.blocked(pose, turning)
+
+
 def test_low_obstacle_guard_accounts_for_closing_motion_and_expires_points():
     guard = NearField()
     p = Pose2D(0., 0., 0.)

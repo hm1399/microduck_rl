@@ -343,6 +343,10 @@ caused by lost range in a three-second window close the request as incomplete.
 Observation stops reserve the initial heading uncertainty and require three
 fresh views while stationary inside the designated zone. Apply `NearField`
 and the full-body region check to the final command, including launch pulses.
+For static-room exploration, use `NearField(exploration=True)` on both the
+candidate and its paired reference. It keeps obstacle returns for 15 seconds
+in continuous odometry coordinates across turns. Create it per request.
+Find requests keep the 3-second default. Old points can only stop movement.
 The separate simulator benchmarks use a body-frame velocity sensor for odometry.
 They do not establish hardware performance or authorize automatic following.
 

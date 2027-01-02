@@ -285,7 +285,10 @@ class NearField:
     A return may only veto a command. Absence of a return never proves clearance.
     """
 
-    def __init__(self):
+    def __init__(self, *, exploration: bool = False):
+        # A turn can hide a divider for an entire approach. Retain its veto
+        # in continuous odometry coordinates, independent of map corrections.
+        self._memory_ms = 15_000 if exploration else 3_000
         self.clouds = deque()
         self.points = np.empty((0, 2))
 
@@ -300,7 +303,7 @@ class NearField:
         if self.clouds and self.clouds[-1][0] >= ms:
             raise ValueError("Nonmonotonic depth packet")
         self.clouds.append((ms, observed))
-        while self.clouds[0][0] < ms-3000:
+        while self.clouds[0][0] < ms - self._memory_ms:
             self.clouds.popleft()
         self.points = np.concatenate([p for _, p in self.clouds])
 
