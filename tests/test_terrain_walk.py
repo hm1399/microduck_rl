@@ -1457,3 +1457,66 @@ def test_v25_only_disables_imu_heading_feedback_in_training(backlash):
             assert vars(a.commands["twist"]) == vars(b.commands["twist"])
         else:
             assert a.commands == b.commands
+
+
+def test_v26_lateral_only_immediate_targets_and_v22_parity():
+    from unittest.mock import patch
+    import torch
+    from mjlab.actuator.actuator import ActuatorCmd
+    from mjlab.tasks.registry import load_env_cfg
+    from mjlab_microduck.actuator.friction_dr_bam import FrictionDRBamActuator, FrictionDRBamActuatorCfg
+    from mjlab_microduck.tasks.microduck_terrain_env_cfg import (
+        MicroduckTerrainV22RlCfg,
+        MicroduckTerrainV26RlCfg,
+        TerrainLateralImmediateHeadingCommandCfg,
+        make_microduck_terrain_v22_env_cfg,
+        make_microduck_terrain_v26_env_cfg,
+    )
+
+    v22 = make_microduck_terrain_v22_env_cfg()
+    v26 = make_microduck_terrain_v26_env_cfg()
+    v26_play = make_microduck_terrain_v26_env_cfg(play=True)
+    v26_bl = load_env_cfg("Mjlab-Velocity-Sym-Rough-V26-Backlash-MicroDuck")
+    v26_bl_play = load_env_cfg("Mjlab-Velocity-Sym-Rough-V26-Backlash-MicroDuck", play=True)
+
+    assert isinstance(v26.commands["twist"], TerrainLateralImmediateHeadingCommandCfg)
+    assert v26.rewards.keys() == v22.rewards.keys()
+    assert v26.rewards["level_head_walking"].weight == 4.0
+    assert v26.rewards["lateral_walk_progress"].weight == 3.0
+    assert v26.rewards["straight_walk_progress"].weight == 1.5
+    assert MicroduckTerrainV26RlCfg.algorithm.symmetry_cfg["mirror_loss_coeff"] == 4.0
+    assert MicroduckTerrainV26RlCfg.experiment_name == "microduck_terrain_walk_v26"
+    assert MicroduckTerrainV22RlCfg.algorithm.symmetry_cfg["mirror_loss_coeff"] == 4.0
+
+    for cfg in (v26, v26_bl):
+        act, = cfg.scene.entities["robot"].articulation.actuators
+        assert act.immediate_target_stride == 2
+        assert act.immediate_target_lateral_only is True
+        assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
+    for cfg in (v26_play, v26_bl_play):
+        act, = cfg.scene.entities["robot"].articulation.actuators
+        assert act.immediate_target_stride == 0
+        assert act.immediate_target_lateral_only is False
+
+    from types import SimpleNamespace
+    class _StubAct(FrictionDRBamActuator):
+        def __init__(self, n, stride, lateral_only):
+            self.cfg = SimpleNamespace(
+                immediate_target_stride=stride,
+                immediate_target_lateral_only=lateral_only,
+            )
+            self._immediate_rows = (torch.arange(n) % stride == 0)[:, None]
+            self._immediate_gate = torch.zeros_like(self._immediate_rows)
+            self._delay_buffer = True
+
+    stub = _StubAct(8, 2, True)
+    cur = torch.ones((8, 3))
+    old = torch.zeros((8, 3))
+    with patch("bam.mjlab.BamActuator.apply_delay", return_value=ActuatorCmd(old, None, None, old, old)):
+        out0 = stub.apply_delay(ActuatorCmd(cur, None, None, old, old))
+        assert torch.equal(out0.position_target, old)
+        stub.set_immediate_gate(torch.tensor([True, True, False, False, True, True, False, False]))
+        out1 = stub.apply_delay(ActuatorCmd(cur, None, None, old, old))
+        expected = torch.zeros((8, 3))
+        expected[[0, 4]] = 1.0
+        assert torch.equal(out1.position_target, expected)

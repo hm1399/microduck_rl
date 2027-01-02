@@ -34,13 +34,27 @@ class FrictionDRBamActuator(BamActuator):
         self.friction_scale = torch.ones_like(self.kp_scale)
         self.default_friction_scale = self.friction_scale.clone()
 
+        lateral_only = getattr(self.cfg, "immediate_target_lateral_only", False)
+        if lateral_only and not self.cfg.immediate_target_stride:
+            raise ValueError("immediate_target_lateral_only requires immediate_target_stride >= 2")
         if self.cfg.immediate_target_stride:
             stride = self.cfg.immediate_target_stride
             if stride < 2 or self.command_field != "position" or self._delay_buffer is None:
                 raise ValueError("Mixed target timing requires delayed position control and stride >= 2")
             n = self.kp_scale.shape[0]
             self._immediate_rows = (torch.arange(n, device=device) % stride == 0)[:, None]
-            print(f"[bam] immediate targets={(n + stride - 1) // stride}/{n} stride={stride}", flush=True)
+            if lateral_only:
+                self._immediate_gate = torch.zeros_like(self._immediate_rows)
+                print(f"[bam] immediate targets=lateral_only stride={stride} n={n}", flush=True)
+            else:
+                print(f"[bam] immediate targets={(n + stride - 1) // stride}/{n} stride={stride}", flush=True)
+
+    def set_immediate_gate(self, mask: torch.Tensor) -> None:
+        if not getattr(self.cfg, "immediate_target_lateral_only", False):
+            raise ValueError("set_immediate_gate requires immediate_target_lateral_only=True")
+        if mask.dtype != torch.bool or mask.shape != (self._immediate_gate.shape[0],):
+            raise ValueError(f"Expected bool mask of shape ({self._immediate_gate.shape[0]},), got {mask.dtype} {tuple(mask.shape)}")
+        self._immediate_gate[:, 0].copy_(mask)
 
     def apply_delay(self, cmd: ActuatorCmd) -> ActuatorCmd:
         # Always advance every row, including on extra writes at partial resets.
@@ -49,8 +63,9 @@ class FrictionDRBamActuator(BamActuator):
         delayed = super().apply_delay(cmd)
         if not self.cfg.immediate_target_stride:
             return delayed
+        rows = self._immediate_rows & self._immediate_gate if getattr(self.cfg, "immediate_target_lateral_only", False) else self._immediate_rows
         return dataclasses.replace(delayed, position_target=torch.where(
-            self._immediate_rows, cmd.position_target, delayed.position_target,
+            rows, cmd.position_target, delayed.position_target,
         ))
 
     def _compute_friction_budget(
@@ -79,6 +94,7 @@ class FrictionDRBamActuatorCfg(BamActuatorCfg):
     # Zero keeps standard BAM timing. Otherwise row 0 and every Nth row
     # thereafter receive the current position target throughout training.
     immediate_target_stride: int = 0
+    immediate_target_lateral_only: bool = False
 
     def build(self, entity, target_ids, target_names) -> FrictionDRBamActuator:
         return FrictionDRBamActuator(self, entity, target_ids, target_names)

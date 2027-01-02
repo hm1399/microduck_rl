@@ -877,3 +877,81 @@ def make_microduck_terrain_v25_env_cfg(play: bool = False):
 
 MicroduckTerrainV25RlCfg = deepcopy(MicroduckTerrainV24RlCfg)
 MicroduckTerrainV25RlCfg.experiment_name = MicroduckTerrainV25RlCfg.run_name = "microduck_terrain_walk_v25"
+
+
+class TerrainLateralImmediateHeadingCommand(TerrainHeadingCommand):
+    """Keep v22 IMU heading feedback intact and gate BAM immediate targets strictly to pure-lateral envs."""
+
+    def _pure_lateral_from_requested(self) -> torch.Tensor:
+        x, y, z = self.requested_twist.unbind(-1)
+        return ((x == 0.) & (y.abs() == .20) & (z == 0.)
+                & ~self.is_standing_env & ~self.is_forward_env
+                & ~self.is_heading_env & ~self.is_world_env)
+
+    def _sync_immediate_gate(self) -> None:
+        act, = self._env.scene["robot"].actuators
+        act.set_immediate_gate(self._pure_lateral_from_requested())
+
+    def _resample_command(self, env_ids):
+        super()._resample_command(env_ids)
+        self._sync_immediate_gate()
+
+    def _update_command(self):
+        super()._update_command()
+        self._sync_immediate_gate()
+
+
+@dataclass(kw_only=True)
+class TerrainLateralImmediateHeadingCommandCfg(TerrainHeadingCommandCfg):
+    command_class = TerrainLateralImmediateHeadingCommand
+
+
+def _lateral_immediate_audit(env):
+    """Verify v22 lateral progress AND strict lateral-only immediate-target gating across ticks 1..120."""
+    correction = _lateral_progress_audit(env)
+    term = env.command_manager.get_term("twist")
+    tick = term._ticks + 1
+    if tick <= 120:
+        act, = env.scene["robot"].actuators
+        if tick == 1:
+            if act.cfg.immediate_target_stride != 2 or not act.cfg.immediate_target_lateral_only:
+                raise ValueError("Unexpected v26 lateral-only immediate-target configuration")
+            term._lat_imm_counts = torch.zeros(4, dtype=torch.long, device=env.device)
+        side = mdp._pure_lateral_command(term)
+        gate = act._immediate_gate[:, 0]
+        imm = act._immediate_rows[:, 0] & gate
+        term._lat_imm_counts.add_(torch.stack((
+            side & imm,
+            side & ~imm,
+            ~side & imm,
+            gate != side,
+        )).sum(1))
+        if tick == 120:
+            si, sd, nsi, mm = term._lat_imm_counts.tolist()
+            print(f"[terrain-v26] lateral_immediate stride={act.cfg.immediate_target_stride} "
+                  f"side_imm={si} side_del={sd} non_side_imm={nsi} mismatch={mm}", flush=True)
+    return correction
+
+
+def set_terrain_v26_target_mix(cfg):
+    """Keep v22 lag draws on all non-lateral commands; deliver immediate targets to 50% of pure-lateral envs."""
+    act, = cfg.scene.entities["robot"].articulation.actuators
+    if (act.delay_min_lag, act.delay_max_lag, act.delay_update_period,
+            act.delay_per_env_phase, act.delay_hold_prob) != (0, 6, 200, True, 0.):
+        raise ValueError("Terrain v26 requires the v11/v22 actuator delay distribution")
+    act.immediate_target_stride = 2
+    act.immediate_target_lateral_only = True
+
+
+def make_microduck_terrain_v26_env_cfg(play: bool = False):
+    """Keep v22 verbatim (IMU ON, lhw=4, mirror=4, lat_progress=3, 0-6 lag on all terrain); add lateral-only immediate targets on 50% of pure-lateral commands."""
+    cfg = make_microduck_terrain_v22_env_cfg(play=play)
+    if not play:
+        set_terrain_v26_target_mix(cfg)
+        cfg.commands["twist"] = TerrainLateralImmediateHeadingCommandCfg(**vars(cfg.commands["twist"]))
+        cfg.metrics["heading_correction_abs"].func = _lateral_immediate_audit
+    return cfg
+
+
+MicroduckTerrainV26RlCfg = deepcopy(MicroduckTerrainV22RlCfg)
+MicroduckTerrainV26RlCfg.experiment_name = MicroduckTerrainV26RlCfg.run_name = "microduck_terrain_walk_v26"
