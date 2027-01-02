@@ -955,3 +955,70 @@ def make_microduck_terrain_v26_env_cfg(play: bool = False):
 
 MicroduckTerrainV26RlCfg = deepcopy(MicroduckTerrainV22RlCfg)
 MicroduckTerrainV26RlCfg.experiment_name = MicroduckTerrainV26RlCfg.run_name = "microduck_terrain_walk_v26"
+
+
+class TerrainMixedHeadingLateralImmediateCommand(TerrainLateralImmediateHeadingCommand):
+    """Keep v26 lateral-only immediate targets; apply 200 Hz IMU heading feedback to 50% (odd) pure-forward envs only."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self._imu_assisted_rows = (torch.arange(env.num_envs, device=self.device) % 2 == 1)
+        self._mixed_counts = torch.zeros(4, dtype=torch.long, device=self.device)
+
+    def _update_command(self):
+        pending = self._pending_heading.clone()
+        TerrainRecentLateralCommand._update_command(self)
+        x, y, z = self.requested_twist.unbind(-1)
+        eligible = (self.is_forward_env & ~self.is_world_env & ~self.is_heading_env
+                    & ~self.is_standing_env & (x >= hold.MIN_SPEED) & (y == 0.) & (z == 0.))
+        restart = pending | ~eligible | ~self.active | (x != self._applied[:, 0])
+        self.active.copy_(eligible)
+        self.angle.masked_fill_(restart, 0.)
+        self.delayed.masked_fill_(restart, 0.)
+        self.bad_imu.masked_fill_(pending, False)
+        self.correction.masked_fill_(restart, 0.)
+        if self._samples:
+            if self._samples != hold.DECIMATION:
+                raise RuntimeError("Incomplete heading feedback tick")
+            error = torch.atan2(self.delayed.sin(), self.delayed.cos())
+            error = error.sign() * (error.abs() - hold.DEADBAND).clamp_min(0.)
+            raw_corr = (-hold.GAIN * error).clamp(-hold.LIMIT, hold.LIMIT)
+            self.correction.copy_(torch.where(self._imu_assisted_rows, raw_corr, 0.))
+            self.delayed.copy_(self.angle)
+            self._samples = 0
+            self._ticks += 1
+            if self._ticks <= 100:
+                assisted = self._imu_assisted_rows
+                self._seen.add_((assisted & (self.correction.abs() > .001)).sum())
+                self._mixed_counts.add_(torch.stack((
+                    eligible & assisted,
+                    eligible & ~assisted,
+                    assisted & (self.correction.abs() > .001),
+                    (~assisted) & (self.correction.abs() > 0.),
+                )).sum(1))
+                if self._ticks == 100:
+                    ae, ue, ac, uc = self._mixed_counts.tolist()
+                    print(f"[terrain-v18] imu_hz=200 delay=1 gain={hold.GAIN} limit={hold.LIMIT}"
+                          f" deadband={hold.DEADBAND} corrected={int(self._seen)}", flush=True)
+                    print(f"[terrain-v27] mixed_imu stride=2 assisted_elig={ae} unassisted_elig={ue}"
+                          f" assisted_corr={ac} unassisted_corr={uc}", flush=True)
+        self._applied.copy_(self.requested_twist)
+        self._applied[:, 2].add_(self.correction)
+        self._sync_immediate_gate()
+
+
+@dataclass(kw_only=True)
+class TerrainMixedHeadingLateralImmediateCommandCfg(TerrainLateralImmediateHeadingCommandCfg):
+    command_class = TerrainMixedHeadingLateralImmediateCommand
+
+
+def make_microduck_terrain_v27_env_cfg(play: bool = False):
+    """Keep v26 verbatim (v22 + lateral-only immediate targets stride=2); apply IMU heading feedback to 50% (odd) forward envs only."""
+    cfg = make_microduck_terrain_v26_env_cfg(play=play)
+    if not play:
+        cfg.commands["twist"] = TerrainMixedHeadingLateralImmediateCommandCfg(**vars(cfg.commands["twist"]))
+    return cfg
+
+
+MicroduckTerrainV27RlCfg = deepcopy(MicroduckTerrainV26RlCfg)
+MicroduckTerrainV27RlCfg.experiment_name = MicroduckTerrainV27RlCfg.run_name = "microduck_terrain_walk_v27"

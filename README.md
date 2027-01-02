@@ -194,6 +194,7 @@ uv run train v6-StandUp --env.scene.num-envs 4096 --agent.max_iterations 15000
 | `Mjlab-Velocity-Sym-Rough-V24-MicroDuck` | groundcontact, ramps, low boards | Uses v22 with immediate actuator targets on one in sixteen training rows (stride 16 vs v23's stride 8). Other rows retain lag 0–6. Observation timing, rewards, v5-1500 warm start and play stay unchanged. |
 | `Mjlab-Velocity-Sym-Rough-V25-MicroDuck` | groundcontact, ramps, low boards | Keeps v24 verbatim (v5-1500 warm start, lhw 4, mirror 4, lateral progress 3, stride 16) and disables training-time IMU yaw-rate heading feedback so unassisted yaw drift is directly exposed to PPO. |
 | `Mjlab-Velocity-Sym-Rough-V26-MicroDuck` | V22 + lateral-only immediate targets on 50% of pure-lateral commands (IMU ON, 100% 0–6 lag on terrain) |
+| `Mjlab-Velocity-Sym-Rough-V27-MicroDuck` | V26 + 50/50 mixed IMU heading feedback (odd envs assisted, even envs unassisted) |
 | `Mjlab-VelStand-{Flat,Rough}-MicroDuck` | flat/rough | Walking + fall recovery in one policy |
 | `Mjlab-StandUp-{Flat,Rough}-MicroDuck` | flat/rough | Stand up from face-down/face-up/sitting, then hold the stand + body-pose control |
 | `v6.11-FaceUpStand` | flat | Rear-tilt recovery from the original v6 checkpoint. Recovery time scores zero at 3 s, with quadratic early credit and increasing late cost. The longest uninterrupted stand earns up to 8 points over 5 s. |

@@ -1520,3 +1520,39 @@ def test_v26_lateral_only_immediate_targets_and_v22_parity():
         expected = torch.zeros((8, 3))
         expected[[0, 4]] = 1.0
         assert torch.equal(out1.position_target, expected)
+
+
+def test_v27_mixed_imu_heading_and_v26_parity():
+    from mjlab.tasks.registry import load_env_cfg
+    from mjlab_microduck.tasks.microduck_terrain_env_cfg import (
+        MicroduckTerrainV26RlCfg,
+        MicroduckTerrainV27RlCfg,
+        TerrainMixedHeadingLateralImmediateCommandCfg,
+        make_microduck_terrain_v26_env_cfg,
+        make_microduck_terrain_v27_env_cfg,
+    )
+
+    v26 = make_microduck_terrain_v26_env_cfg()
+    v27 = make_microduck_terrain_v27_env_cfg()
+    v27_play = make_microduck_terrain_v27_env_cfg(play=True)
+    v27_bl = load_env_cfg("Mjlab-Velocity-Sym-Rough-V27-Backlash-MicroDuck")
+    v27_bl_play = load_env_cfg("Mjlab-Velocity-Sym-Rough-V27-Backlash-MicroDuck", play=True)
+
+    assert isinstance(v27.commands["twist"], TerrainMixedHeadingLateralImmediateCommandCfg)
+    assert v27.rewards.keys() == v26.rewards.keys()
+    assert v27.rewards["level_head_walking"].weight == 4.0
+    assert v27.rewards["lateral_walk_progress"].weight == 3.0
+    assert v27.rewards["straight_walk_progress"].weight == 1.5
+    assert MicroduckTerrainV27RlCfg.algorithm.symmetry_cfg["mirror_loss_coeff"] == 4.0
+    assert MicroduckTerrainV27RlCfg.experiment_name == "microduck_terrain_walk_v27"
+    assert MicroduckTerrainV26RlCfg.algorithm.symmetry_cfg["mirror_loss_coeff"] == 4.0
+
+    for cfg in (v27, v27_bl):
+        act, = cfg.scene.entities["robot"].articulation.actuators
+        assert act.immediate_target_stride == 2
+        assert act.immediate_target_lateral_only is True
+        assert (act.delay_min_lag, act.delay_max_lag, act.delay_update_period) == (0, 6, 200)
+    for cfg in (v27_play, v27_bl_play):
+        act, = cfg.scene.entities["robot"].articulation.actuators
+        assert act.immediate_target_stride == 0
+        assert act.immediate_target_lateral_only is False
