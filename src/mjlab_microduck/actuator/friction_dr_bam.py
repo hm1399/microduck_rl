@@ -64,9 +64,9 @@ class FrictionDRBamActuator(BamActuator):
         if not self.cfg.immediate_target_stride:
             return delayed
         rows = self._immediate_rows & self._immediate_gate if getattr(self.cfg, "immediate_target_lateral_only", False) else self._immediate_rows
-        return dataclasses.replace(delayed, position_target=torch.where(
-            rows, cmd.position_target, delayed.position_target,
-        ))
+        target = torch.where(rows, cmd.position_target, delayed.position_target)
+        self.last_terrain_target = target.detach()
+        return dataclasses.replace(delayed, position_target=target)
 
     def _compute_friction_budget(
         self,

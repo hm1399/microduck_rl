@@ -627,6 +627,8 @@ def _v18_numerical_fault(env, sensor_names=()):
         print(f"[terrain-v18] nonfinite step={env.common_step_counter} row={row}"
               f" count={int(bad.sum())} imu={bool(term.bad_imu[row])} fields={failed}", flush=True)
         term._reported_fault = True
+        if hasattr(term, "fault_history"):
+            term.fault_history.emit(row, env.common_step_counter, env.cfg.decimation)
     return bad
 
 
@@ -1016,7 +1018,11 @@ def make_microduck_terrain_v27_env_cfg(play: bool = False):
     """Keep v26 verbatim (v22 + lateral-only immediate targets stride=2); apply IMU heading feedback to 50% (odd) forward envs only."""
     cfg = make_microduck_terrain_v26_env_cfg(play=play)
     if not play:
+        from .terrain_fault import recorded_push, record_heading_sample
+
         cfg.commands["twist"] = TerrainMixedHeadingLateralImmediateCommandCfg(**vars(cfg.commands["twist"]))
+        cfg.metrics["heading_imu_abs_rad"].func = record_heading_sample
+        cfg.events["push_robot"].func = recorded_push
     return cfg
 
 

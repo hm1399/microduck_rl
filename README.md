@@ -267,6 +267,27 @@ selects the walker immediately with brief pitch support. Manual head control
 and recovery take priority. The exported ONNX and hardware runtime do not
 include this compensation.
 
+### Terrain fault history
+
+V27 training (including Backlash) keeps a device-local ring of the latest 16
+physics samples at 200 Hz. Play and older recipes retain their previous hooks.
+Look for `[terrain-history] armed` in the private training log. The first
+`[terrain-v18] nonfinite` line identifies the affected row and total count.
+For that row, read the subsequent `[terrain-history] {` lines as JSON after
+removing the prefix. Require consecutive indices from zero to `total - 1`.
+The records stop at termination, before reset, and exclude earlier episodes.
+Nonfinite numbers appear as strings (`nan`, `inf`, `-inf`).
+
+`step` is the one-based control counter and `substep` runs from 1 to 4.
+`episode_tick` counts completed control steps before this tick. Each signal
+is a flattened row in simulator order. Foot sites and forces are left then
+right. Subtract `origin` from world positions to inspect the local deck.
+`sampled_lag` is the buffer draw. Use `target` for the actual position target
+after delay and immediate bypass. `push_tick_dv` contains the most recent
+push tick and recorded world velocity change (−1 if absent). Derived site
+and force readings may lag the integrated state by one physics substep.
+This diagnostic record cannot restore a simulation or certify a policy.
+
 ### Walking takeovers and skill checks
 
 Generate the walking bank before constructing a Run-Handoff or Run-Line
